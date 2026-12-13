@@ -23,6 +23,9 @@ cmake -S . -B out -G Ninja -DREXSDK_DIR=<path to rexglue-sdk>
 cmake --build out && ctest --test-dir out
 ```
 
+See [docs/portal-protocol.md](docs/portal-protocol.md) for the wire protocol and
+[docs/figures.md](docs/figures.md) for figure files, the catalog and the F6 overlay.
+
 ## Portal modes
 
 The `portal_mode` setting picks the portal the game sees:
