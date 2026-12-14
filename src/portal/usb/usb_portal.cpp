@@ -170,6 +170,21 @@ UsbPortal::UsbPortal() : traffic_("usb", [](const std::string& line) { REXLOG_IN
     for (const hid_device_info* d = list; d != nullptr; d = d->next) {
       REXLOG_WARN("Portal (usb): no known portal opened; vendor 1430 HID device {:04x}, usage page {:04x}, usage "
                   "{:04x}, interface {}", d->product_id, d->usage_page, d->usage, d->interface_number);
+      // Listed but not opened: say why (on Linux, no access to the device node, or another program holds it).
+      if (hid_device* probe = hid_open_path(d->path)) {
+        hid_close(probe);
+      } else {
+        const std::string error = HidErrorUtf8(nullptr);
+        REXLOG_WARN("Portal (usb): opening {:04x}:{:04x} failed: {}", d->vendor_id, d->product_id, error);
+#ifdef __linux__
+        if (error.find("ACCESS") != std::string::npos || error.find("ermission") != std::string::npos) {
+          REXLOG_WARN("Portal (usb): give your user access to the portal with a udev rule (TAG+=\"uaccess\" for "
+                      "{:04x}:{:04x}), then plug the portal in again", d->vendor_id, d->product_id);
+        } else if (error.find("initialize") != std::string::npos) {
+          REXLOG_WARN("Portal (usb): another program may be using the portal; close it and the game retries");
+        }
+#endif
+      }
     }
     hid_free_enumeration(list);
   }
