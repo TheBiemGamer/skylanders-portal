@@ -1,6 +1,10 @@
 #include "portal_rex/portal_rex.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -18,7 +22,9 @@
 #include <rex/ui/keybinds.h>
 #include <rex/logging.h>
 
+#include "portal/figure_catalog.h"
 #include "portal/figure_file.h"
+#include "portal/figure_stats.h"
 #include "portal/hybrid/real_portal_bridge.h"
 #include "portal/portal_device.h"
 #include "portal/portal_mode.h"
@@ -65,6 +71,36 @@ std::atomic<skylanders::portal::Xbox360Portal*> g_xbox360{nullptr};
 // The hybrid bridge has a real portal of either kind (RealPortalConnected).
 std::atomic<bool> g_bridge_has_real{false};
 
+// The game's last ready ('R') and activate ('A') commands, whichever portal they went to. A portal made by a live
+// portal_mode switch starts switched off and the game doesn't set it up again (tsapZ, 2026-11-11): the new portal
+// gets these two first (ReplayGameSetup, UsbHotPlugPortal).
+std::mutex g_game_setup_mutex;
+std::optional<skylanders::portal::Report> g_game_ready;     // guarded by g_game_setup_mutex
+std::optional<skylanders::portal::Report> g_game_activate;  // guarded by g_game_setup_mutex
+
+// Keeps an R or A of the game's (a command frame: 0B 14, then the report).
+void NoteGameSetup(std::span<const uint8_t> buffer) {
+  if (buffer.size() < 3 || buffer[0] != skylanders::portal::kFrameHeader0 ||
+      buffer[1] != skylanders::portal::kFrameHeader1 || (buffer[2] != 'R' && buffer[2] != 'A')) {
+    return;
+  }
+  std::array<uint8_t, skylanders::portal::kFrameSize> frame{};
+  std::memcpy(frame.data(), buffer.data(), std::min(buffer.size(), frame.size()));
+  const std::optional<skylanders::portal::Report> report = skylanders::portal::ReportFromFrame(frame.data());
+  if (!report) return;
+  std::lock_guard<std::mutex> lock(g_game_setup_mutex);
+  ((*report)[0] == 'R' ? g_game_ready : g_game_activate) = *report;
+}
+
+struct GameSetup {
+  std::optional<skylanders::portal::Report> ready;
+  std::optional<skylanders::portal::Report> activate;
+};
+GameSetup LastGameSetup() {
+  std::lock_guard<std::mutex> lock(g_game_setup_mutex);
+  return {g_game_ready, g_game_activate};
+}
+
 // Set once a game hook has sent clean speaker PCM (SubmitSpeakerPcm).
 std::atomic<bool> g_speaker_pcm_tap{false};
 
@@ -96,6 +132,7 @@ class XamPortalHandler final : public rex::kernel::xam::NonControllerHandler {
   uint32_t Write(uint32_t device_id, std::span<const uint8_t> buffer) override {
     (void)device_id;
     std::lock_guard<std::mutex> lock(mu_);
+    NoteGameSetup(buffer);  // for a portal a live switch makes later
     // LED updates ('C') arrive ~10 times a second, and speaker audio (0B 17) constantly; leave
     // them out.
     if (buffer.size() >= 3 && buffer[1] == 0x14 && buffer[2] != 'C') {
@@ -214,6 +251,11 @@ skylanders::portal::UsbPortal* SetUpUsbPortal() {
   auto* usb = new skylanders::portal::UsbPortal();  // never freed if published, see below
   if (usb->IsOpen()) return usb;
   delete usb;  // never published anywhere, so nothing else could have seen this one -- safe to free
+  // The game itself only says it can't find the portal; the log says why, once a run.
+  static std::atomic<bool> hinted{false};
+  if (const char* driver = skylanders::portal::UnusablePortalDriver(); driver && !hinted.exchange(true)) {
+    REXLOG_WARN("Portal: the portal has the {} driver, which the game can't open (Zadig: WinUSB)", driver);
+  }
   return nullptr;
 }
 
@@ -227,11 +269,30 @@ skylanders::portal::UsbPortal* SetUpUsbPortal() {
 // frees those), so g_usb_portal only ever points at a real, currently-connected device or null.
 class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
  public:
-  UsbHotPlugPortal() { TryConnect(); }
+  // `setup`: the game's R and A from before a live switch (LastGameSetup), sent as for a portal
+  // plugged back in.
+  explicit UsbHotPlugPortal(const GameSetup& setup = {}) {
+    if (setup.ready) {
+      last_ready_ = *setup.ready;
+      have_ready_ = true;
+    }
+    if (setup.activate) {
+      last_activate_ = *setup.activate;
+      have_activate_ = true;
+    }
+    TryConnect();
+  }
 
   void Write(const skylanders::portal::Report& report) override {
     MaybeReconnect();
-    if (report[0] == 'A') last_activate_ = report[1];  // replayed to a replugged portal
+    // The game's last ready ('R') and activate ('A') commands, for a portal plugged back in.
+    if (report[0] == 'R') {
+      last_ready_ = report;
+      have_ready_ = true;
+    } else if (report[0] == 'A') {
+      last_activate_ = report;
+      have_activate_ = true;
+    }
     if (current_) current_->Write(report);
   }
 
@@ -242,19 +303,34 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
   skylanders::portal::Report Read() override {
     MaybeReconnect();
     if (!current_) {
-      // Unplugged: every slot empty, so the game takes the figures off instead of keeping them.
-      // Only once a portal was connected; without one the game keeps saying there is no portal.
-      if (!was_connected_) return {};
+      if (!was_connected_) return skylanders::portal::Report{};
+      // Unplugged: every slot empty, so the figures leave the game instead of staying in it with
+      // nothing behind them (Core of Light #60, TheBiemGamer).
       skylanders::portal::Report empty{};
       empty[0] = 0x53;
-      empty[5] = offline_counter_++;
-      empty[6] = last_activate_.value_or(0) ? 1 : 0;
+      empty[5] = unplugged_counter_++;
+      empty[6] = 1;
       return empty;
     }
     skylanders::portal::Report report = current_->Read();
-    if (swallow_replies_ > 0 && (report[0] == 0x52 || report[0] == 0x41)) {
-      --swallow_replies_;  // the answer to our own reset/activate on reconnect, not the game's
-      report = {};
+    // The answers to the commands replayed for a portal plugged back in aren't the game's: R's,
+    // then A's (sent once R is answered, as the game does it). Within a second only, so an answer the
+    // game waits for itself is never kept from it.
+    const auto now = std::chrono::steady_clock::now();
+    if (hide_ready_reply_ && now - replayed_at_ > std::chrono::seconds(1)) hide_ready_reply_ = false;
+    if (hide_activate_reply_ && now - replayed_at_ > std::chrono::seconds(1)) hide_activate_reply_ = false;
+    if (hide_ready_reply_ && report[0] == 'R') {
+      hide_ready_reply_ = false;
+      if (have_activate_) {
+        current_->Write(last_activate_);
+        hide_activate_reply_ = true;
+        replayed_at_ = now;
+      }
+      return skylanders::portal::Report{};
+    }
+    if (hide_activate_reply_ && report[0] == 'A') {
+      hide_activate_reply_ = false;
+      return skylanders::portal::Report{};
     }
     ApplyAnnounceStep(report, phase_, added_reports_);
     return report;
@@ -267,20 +343,15 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
     if (current_) {
       phase_ = AnnouncePhase::kForceEmpty;
       added_reports_ = 0;
-      REXLOG_INFO("Portal: usb device connected");
-      if (was_connected_ && last_activate_) {
-        // A replugged portal powers up switched off, and the game never noticed it was gone, so it
-        // won't reset and activate it again: do that for it, with the game's last activate.
-        skylanders::portal::Report reset{};
-        reset[0] = 'R';
-        current_->Write(reset);
-        skylanders::portal::Report activate{};
-        activate[0] = 'A';
-        activate[1] = *last_activate_;
-        current_->Write(activate);
-        swallow_replies_ = 2;
-        REXLOG_INFO("Portal: reset and activated the replugged usb portal");
+      // Plugged in (again) after the game set the portal up: a portal comes up switched off, and the
+      // game, which didn't see it go, won't set it up again. Its last R, then its A, are sent for it.
+      if (have_ready_) {
+        current_->Write(last_ready_);
+        hide_ready_reply_ = true;
+        hide_activate_reply_ = false;
+        replayed_at_ = std::chrono::steady_clock::now();
       }
+      REXLOG_INFO("Portal: usb device connected{}", have_ready_ ? " (the game's set-up sent again)" : "");
       was_connected_ = true;
       return;
     }
@@ -314,16 +385,24 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
   AnnouncePhase phase_ = AnnouncePhase::kForceEmpty;
   int added_reports_ = 0;
   std::chrono::steady_clock::time_point last_attempt_{};
-  bool was_connected_ = false;                // a portal was open at some point this run
-  std::optional<uint8_t> last_activate_;      // argument of the game's last 'A' command
-  int swallow_replies_ = 0;                   // replies to our reconnect reset/activate still due
-  uint8_t offline_counter_ = 0;               // status counter while unplugged
+  // Replug recovery (Core of Light #60): the game's last R and A, and which replies to hide.
+  skylanders::portal::Report last_ready_{};
+  skylanders::portal::Report last_activate_{};
+  bool have_ready_ = false;
+  bool have_activate_ = false;
+  bool hide_ready_reply_ = false;
+  bool hide_activate_reply_ = false;
+  std::chrono::steady_clock::time_point replayed_at_{};
+  bool was_connected_ = false;
+  uint8_t unplugged_counter_ = 0;
 };
 
 // portal_mode "hybrid" (portal/hybrid/real_portal_bridge.h). The bridge, its thread and the USB
 // portal it drives live for the whole process like the portals; switching away stops the thread.
 std::atomic<skylanders::portal::RealPortalBridge*> g_bridge{nullptr};
 std::atomic<uint32_t> g_bridge_generation{0};
+std::mutex g_arrived_mutex;
+std::function<void(int)> g_arrived_handler;  // guarded by g_arrived_mutex
 
 // What the game talks to in hybrid mode: the software portal (with the same announce dance as
 // TransitioningPortal), its light commands ('C', 'J', 'L') also going to the real portal.
@@ -335,7 +414,7 @@ class HybridPortal final : public skylanders::portal::PortalDevice {
 
   void Write(const skylanders::portal::Report& report) override {
     software_->Write(report);
-    if (skylanders::portal::RealPortalBridge::IsLight(report)) bridge_->OnLight(report);
+    if (report[0] == 'C' || report[0] == 'J' || report[0] == 'L') bridge_->OnLight(report);
   }
   void WriteAudio(std::span<const int16_t> pcm) override { software_->WriteAudio(pcm); }
   skylanders::portal::Report Read() override {
@@ -420,7 +499,11 @@ void BridgeThread(skylanders::portal::RealPortalBridge* bridge, uint32_t generat
     // own ~11 ms, not that plus this sleep (~15 ms on Windows at the default timer resolution). The
     // HID read waits up to 1 ms itself; the WinUSB and Xbox 360 reads don't, so with those this
     // spins until the reply is in, only while a figure is read or written.
-    if (!bridge->Busy()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    if (bridge->Busy()) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
   }
   g_bridge_has_real.store(false);
   bridge->Step(nullptr);  // takes the copies off
@@ -503,6 +586,21 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
   return software;
 }
 
+// A live switch to the software or hybrid portal: the game's last R and A go to the new portal before the game polls
+// it, so it is switched on like the one before and reports its figures. Their replies are taken off again here: the
+// game didn't ask. Nothing at startup, before the game has sent anything.
+void ReplayGameSetup(skylanders::portal::SoftwarePortal* software) {
+  const GameSetup setup = LastGameSetup();
+  int replies = 0;
+  for (const std::optional<skylanders::portal::Report>& command : {setup.ready, setup.activate}) {
+    if (!command) continue;
+    software->Write(*command);
+    ++replies;
+  }
+  for (int i = 0; i < replies; ++i) software->Read();
+  if (replies) REXLOG_INFO("Portal: the game's set-up sent again to the new portal");
+}
+
 // Switches the active portal to `mode`, live -- called both once at startup and again every time
 // the portal_mode cvar changes afterward (e.g. from the F4 Settings overlay). The previous
 // PortalDevice, if any, is never freed: the game's hook thread reads g_portal via a fresh
@@ -542,12 +640,13 @@ void SwitchPortalMode(std::string_view mode_text) {
     // warning every retry (once a second) while nothing is plugged in, which is not a real
     // problem worth spamming the log over.
     g_software_portal.store(nullptr);
-    g_portal.store(new UsbHotPlugPortal());  // never freed, see this function's comment
+    g_portal.store(new UsbHotPlugPortal(LastGameSetup()));  // never freed, see this function's comment
     REXLOG_INFO("Portal: usb");
     return;
   }
 
   skylanders::portal::SoftwarePortal* software = SetUpSoftwarePortal();
+  ReplayGameSetup(software);  // before anything can see it
   g_usb_portal.store(nullptr);
   g_software_portal.store(software);
   if (*mode == skylanders::portal::PortalMode::kHybrid) {
@@ -556,6 +655,17 @@ void SwitchPortalMode(std::string_view mode_text) {
     skylanders::portal::RealPortalBridge::Options options;
     if (!dir_utf8.empty()) options.backup_dir = skylanders::Utf8ToPath(dir_utf8) / "real";
     options.log = [](const std::string& text) { REXLOG_INFO("{}", text); };
+    options.on_backup_in_use = [](const std::string& name) {
+      REXLOG_WARN("Hybrid portal: {} left out: its backup file is already on the portal from the figure library", name);
+    };
+    options.on_arrived = [](int slot) {
+      std::function<void(int)> handler;
+      {
+        std::lock_guard lock(g_arrived_mutex);
+        handler = g_arrived_handler;
+      }
+      if (handler) handler(slot);
+    };
     auto* bridge = new skylanders::portal::RealPortalBridge(software, std::move(options));
     g_bridge.store(bridge);
     g_portal.store(new HybridPortal(software, bridge));  // never freed, see this function's comment
@@ -611,6 +721,7 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
 
 bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, std::string* error) {
   auto Fail = [&](std::string msg) {
+    REXLOG_WARN("Portal: not placed in slot {}: {}", slot, msg);
     if (error) *error = std::move(msg);
     return false;
   };
@@ -653,7 +764,12 @@ bool CreateAndPlaceFigure(int slot, const portal::SkylanderInfo& sky, std::strin
   if (ec) return Fail("Could not create the folder " + Utf8Path(game_dir) + ".");
 
   const std::filesystem::path path = portal::UniqueFigurePath(game_dir, sky.name);
-  const portal::FigureData data = portal::CreateBlankFigure(sky.id, sky.variant);
+  portal::FigureData data = portal::CreateBlankFigure(sky.id, sky.variant);
+  // A Spyro's Adventure chase figure starts as it leaves its pack: level 5, 2100 gold (tsapZ, Core of Light #215).
+  if (portal::IsMadeChaseTwin(&sky) &&
+      !portal::CreateFigureSaveArea(data, portal::kChaseStartGold, portal::kChaseStartXp)) {
+    REXLOG_WARN("Portal: {} made without its level 5 and gold", sky.name);
+  }
   if (!portal::SaveFigureFileAtomic(path, data)) return Fail("Could not write " + Utf8Path(path) + ".");
   return PlaceFigureFromFile(slot, path, error);
 }
@@ -686,6 +802,31 @@ bool CreateAndPlaceVillainTrap(int slot, const portal::TrapVillain& villain, std
 portal::SoftwarePortal* GetSoftwarePortal() { return g_software_portal.load(); }
 
 portal::UsbPortal* GetUsbPortal() { return g_usb_portal.load(); }
+
+std::vector<uint32_t> RealPortalUids() {
+  portal::RealPortalBridge* bridge = g_bridge.load();
+  return bridge ? bridge->RealUids() : std::vector<uint32_t>{};
+}
+
+bool IsRealPortalCopy(int slot) {
+  portal::RealPortalBridge* bridge = g_bridge.load();
+  return bridge && bridge->IsCopySlot(slot);
+}
+
+void SetRealFigureArrivedHandler(std::function<void(int slot)> handler) {
+  std::lock_guard lock(g_arrived_mutex);
+  g_arrived_handler = std::move(handler);
+}
+
+void TurnRealPortalLightsOff() {
+  // The bridge forgets the game's lights first, so none it still holds goes out after.
+  if (portal::RealPortalBridge* bridge = g_bridge.load()) bridge->DropLights();
+  portal::UsbPortal* usb = g_usb_portal.load();
+  if (!usb) return;
+  if (const int lights = usb->LightsOff(); lights > 0) {
+    REXLOG_INFO("Portal: the real portal's lights off on closing ({} the game had set)", lights);
+  }
+}
 
 bool RealPortalConnected() {
   return g_usb_portal.load() != nullptr || g_xbox360.load() != nullptr || g_bridge_has_real.load();

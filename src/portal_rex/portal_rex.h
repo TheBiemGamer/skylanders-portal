@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <vector>
 #include <optional>
 #include <span>
 #include <string>
@@ -70,6 +73,17 @@ portal::SoftwarePortal* GetSoftwarePortal();
 // overlay. nullptr if portal_mode is not "usb" or no device was found; in "hybrid" it is the
 // device the bridge drives.
 portal::UsbPortal* GetUsbPortal();
+
+// portal_mode "hybrid": the UIDs of the figures standing on the real portal now (each has a copy in the emulated
+// portal), and whether an emulated slot holds such a copy. Empty / false in the other modes. Any thread.
+std::vector<uint32_t> RealPortalUids();
+bool IsRealPortalCopy(int slot);
+// Called on the bridge's thread when a figure from the real portal arrived in an emulated slot.
+void SetRealFigureArrivedHandler(std::function<void(int slot)> handler);
+
+// When the game closes: a real USB portal gets every light the game set turned off, as a console leaves it. Nothing
+// without a real portal.
+void TurnRealPortalLightsOff();
 
 // Whether a real portal of any kind (HID, or the Xbox 360 one on WinUSB) is in use right now,
 // in usb mode or by the hybrid bridge.

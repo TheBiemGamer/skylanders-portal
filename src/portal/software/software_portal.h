@@ -42,6 +42,8 @@ class SoftwarePortal : public PortalDevice {
   bool HasFigure(int slot) const;
   std::optional<FigureData> Figure(int slot) const;
   std::optional<std::filesystem::path> Source(int slot) const;  // nullopt if empty, out of range, or no source
+  // The slot whose figure was placed from `file` (the same file, however spelled), or -1.
+  int SlotWithSource(const std::filesystem::path& file) const;
 
   // A copy of a toy still being read from a real portal (the hybrid bridge, portal_mode hybrid):
   // only the blocks in `known` are there yet, the rest come through FillBlock. The game's read of

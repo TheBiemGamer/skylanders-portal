@@ -271,6 +271,17 @@ bool SoftwarePortal::FinishLoading(int slot, const FigureData& saved) {
   return true;
 }
 
+int SoftwarePortal::SlotWithSource(const std::filesystem::path& file) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (int i = 0; i < kMaxFigures; ++i) {
+    const Slot& s = slots_[i];
+    if (!s.present) continue;
+    const auto& source = s.swap_pending ? s.next_source : s.source;
+    if (source && SameFigureFile(*source, file)) return i;
+  }
+  return -1;
+}
+
 bool SoftwarePortal::PlaceLocked(int slot, const FigureData& data, std::optional<std::filesystem::path> source) {
   // One file, one slot: two slots on the same file save over each other, and one of them loses its
   // progress (Core of Light #60, TheBiemGamer). The menus show such a figure as taken; this catches

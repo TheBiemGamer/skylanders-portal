@@ -38,6 +38,7 @@ add_library(skylanders_portal_core STATIC
     src/portal/figure_info.cpp
     src/portal/figure_stats.cpp
     src/portal/g726.cpp
+    src/portal/old_portal_light.cpp
     src/portal/hybrid/real_portal_bridge.cpp
     src/portal/portal_mode.cpp
     src/portal/xbox_frame.cpp
@@ -59,7 +60,8 @@ if(SKYLANDERS_PORTAL_TESTS)
     enable_testing()
     foreach(t portal_framing_test portal_mode_test software_portal_test figure_file_test
               figure_catalog_test figure_stats_test audio_test xam_bridge_test
-              trap_villain_test g726_test figure_info_test real_portal_bridge_test traffic_log_test)
+              trap_villain_test g726_test figure_info_test real_portal_bridge_test traffic_log_test
+              old_portal_light_test figure_crypto_test)
         add_executable(skylanders_${t} tests/${t}.cpp)
         target_include_directories(skylanders_${t} PRIVATE tests)
         target_link_libraries(skylanders_${t} PRIVATE skylanders_portal_core)
@@ -87,5 +89,18 @@ if(TARGET rex::runtime)
     )
     target_include_directories(skylanders_portal_rex PUBLIC src)
     target_include_directories(skylanders_portal_rex PRIVATE "${REXSDK_DIR}/thirdparty/imgui")
-    target_link_libraries(skylanders_portal_rex PUBLIC skylanders_portal_core rex::runtime hidapi::hidapi SDL3::SDL3)
+    # On Linux the libusb backend, not hidraw: the portal takes commands only as a SET_REPORT on the control channel,
+    # and hidraw sends output reports over the interrupt OUT endpoint, which the portal ignores (tsapZ, Core of Light #128).
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET hidapi::libusb)
+        set(_skylanders_hidapi hidapi::libusb)
+    else()
+        set(_skylanders_hidapi hidapi::hidapi)
+    endif()
+    target_link_libraries(skylanders_portal_rex PUBLIC skylanders_portal_core rex::runtime ${_skylanders_hidapi} SDL3::SDL3)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # The Xbox 360 portal is not a HID device; on Linux it is opened through libusb (hidapi's backend uses it too).
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SKYLANDERS_LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
+        target_link_libraries(skylanders_portal_rex PRIVATE PkgConfig::SKYLANDERS_LIBUSB)
+    endif()
 endif()
