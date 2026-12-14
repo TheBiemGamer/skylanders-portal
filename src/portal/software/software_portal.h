@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -9,6 +10,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include "portal/portal_device.h"
 
@@ -33,31 +35,37 @@ class SoftwarePortal : public PortalDevice {
   // fired for this slot always sees the source that matches whichever figure is actually live at
   // that instant — even across a swap (PlaceFigure called again on an already-present slot) with
   // no separate, independently-lockable bookkeeping that could ever fall out of step with it.
-  //
-  // Returns false if `slot` is out of range, or if `source` is already the file of another slot:
-  // two copies of one figure would save over each other and lose one's progress.
-  //
-  // Swapping (placing onto an occupied slot) while the game has the portal active reports the old
-  // figure as removing for one status report before the new one is added, like a real portal.
-  // Until then writes to the slot are refused: they were meant for the old figure.
   bool PlaceFigure(int slot, const FigureData& data,
-                   std::optional<std::filesystem::path> source = std::nullopt);
-  // A figure still arriving (a real figure being read, see RealPortalBridge): only its first
-  // `ready_blocks` blocks are in `data`. The game's read of a later block gets its answer once
-  // FillFigure has the block, like a real portal still reading, and no status comes meanwhile, as a
-  // busy real portal sends none (after kHeldReadTimeout the read is refused). Writes to blocks not
-  // there yet are refused. Only into an empty slot: false if it holds a figure, or as PlaceFigure.
-  bool PlaceArrivingFigure(int slot, const FigureData& data, int ready_blocks,
-                           std::optional<std::filesystem::path> source = std::nullopt);
-  // More of an arriving figure: its blocks below `ready_blocks`, from `data`. False if the slot is
-  // empty.
-  bool FillFigure(int slot, const FigureData& data, int ready_blocks);
+                   std::optional<std::filesystem::path> source = std::nullopt);  // false if out of range,
+                                                                                  // or `source` is in another slot
   bool RemoveFigure(int slot);  // false if out of range or empty; also forgets the source
   bool HasFigure(int slot) const;
   std::optional<FigureData> Figure(int slot) const;
   std::optional<std::filesystem::path> Source(int slot) const;  // nullopt if empty, out of range, or no source
-  // The slot whose figure was placed from `file` (the same file, however spelled), or -1.
-  int SlotWithSource(const std::filesystem::path& file) const;
+
+  // A copy of a toy still being read from a real portal (the hybrid bridge, portal_mode hybrid):
+  // only the blocks in `known` are there yet, the rest come through FillBlock. The game's read of
+  // a missing block is answered when the block comes, and until then the portal answers nothing at
+  // all, as a real portal busy reading a figure does (no status reports either; after
+  // kReadHoldLimit the read is answered as one that failed, and the game asks again). The game's
+  // writes reach the write callback without the source, so nothing is saved before the copy is
+  // whole (FinishLoading). Only into an empty slot: false otherwise, out of range, or `source` in
+  // another slot. Thread-safe.
+  bool PlaceLoadingFigure(int slot, const FigureData& data, const std::bitset<kBlockCount>& known,
+                          std::optional<std::filesystem::path> source);
+  // One more block (16 bytes) of a loading copy; answers the game's reads waiting for it. Not taken
+  // (false) when the slot holds no loading copy or has the block already: the game wrote it
+  // meanwhile, and the game's data wins. Thread-safe.
+  bool FillBlock(int slot, int block, std::span<const uint8_t> bytes);
+  // The block of a loading copy the game has waited for longest, if it waits for one.
+  std::optional<int> WantedBlock(int slot) const;
+  bool IsLoading(int slot) const;
+  // The copy has every block and its source file holds `saved`: the game's writes save to the
+  // source again from now on. False (still loading) when a block is missing or the data changed
+  // since `saved` (a write came in meanwhile: save that and call again).
+  bool FinishLoading(int slot, const FigureData& saved);
+  // How long a read of a loading copy's missing block waits at most.
+  static constexpr std::chrono::milliseconds kReadHoldLimit{1000};
 
   // Called after a successful figure write ('W' to a present slot and a valid block), with the
   // slot index, the figure's full data at that point, and the source PlaceFigure was given for
@@ -75,7 +83,7 @@ class SoftwarePortal : public PortalDevice {
   // under the portal's lock (like the callback above, but note it fires *inside* Write(), not
   // after unlocking), so it must be cheap and must not call back into this SoftwarePortal.
   // SoftwarePortal deliberately has no ReXGlue dependency of its own (see CMakeLists.txt), so it
-  // cannot call REXLOG_TRACE directly -- whoever wires this up (see portal_rex.cpp, which does
+  // cannot call REXLOG_TRACE directly -- whoever wires this up (see portal_hook.cpp, which does
   // link ReXGlue) does the actual logging. Pass nullptr to remove it.
   void SetResearchLogCallback(
       std::function<void(const char* op, int slot, int block, const uint8_t* data, size_t n)>
@@ -87,31 +95,43 @@ class SoftwarePortal : public PortalDevice {
     bool present = false;
     SlotState state = SlotState::kEmpty;
     int reports_left = 0;  // status reports still to show kAdded
-    int ready_blocks = kBlockCount;  // fewer while the figure is arriving
     FigureData data{};
     std::optional<std::filesystem::path> source;
-    // A swap in progress: the figure that replaces `data` once the game has seen it removed.
-    struct Pending {
-      FigureData data;
-      std::optional<std::filesystem::path> source;
-    };
-    std::optional<Pending> pending;
+    // A swap onto this slot while the game watches (Core of Light #60): the old figure is reported
+    // as removing for one status report, its writes still going to its own file, then this one
+    // comes in as added.
+    bool swap_pending = false;
+    FigureData next_data{};
+    std::optional<std::filesystem::path> next_source;
+    // A copy still being read from a real portal (PlaceLoadingFigure): the blocks it has.
+    bool loading = false;
+    std::bitset<kBlockCount> known;
+  };
+  // A reply for the game. A read of a loading copy's missing block waits in the queue, and every
+  // reply behind it with it (a real portal answers in order), until the block comes.
+  struct Reply {
+    Report report{};
+    int wait_slot = -1;  // >= 0: waits for this slot's block wait_block
+    int wait_block = -1;
+    std::chrono::steady_clock::time_point since{};
   };
 
+  // Puts a pending swap's figure into the slot (as added while active).
+  void ApplySwapLocked(Slot& s);
+  // Answers the reads waiting for `slot` (only those for `block` if it is >= 0): with the block
+  // when the slot's figure has it, else as a read that found no figure.
+  void AnswerWaitsLocked(int slot, int block);
+  // The waiting reads of `slot` answered as finding no figure, and its loading state ended: its
+  // figure is going or being replaced.
+  void EndLoadingLocked(int slot);
+  // `data` into an empty or inactive slot, or as a pending swap (PlaceFigure, PlaceLoadingFigure).
+  bool PlaceLocked(int slot, const FigureData& data, std::optional<std::filesystem::path> source);
+
   Report StatusReportLocked();
-  int SlotWithSourceLocked(const std::filesystem::path& file) const;
-  void FinishSwapLocked(Slot& s);
 
   std::atomic<PortalAudioSink*> audio_sink_{nullptr};
   mutable std::mutex mu_;
-  std::deque<Report> replies_;
-  // The game's read of a block still arriving; answered by Read once the block is there.
-  struct HeldRead {
-    int slot;
-    int block;
-    std::chrono::steady_clock::time_point since;
-  };
-  std::optional<HeldRead> held_;
+  std::deque<Reply> replies_;
   std::array<Slot, kMaxFigures> slots_{};
   bool active_ = false;
   uint8_t counter_ = 0;

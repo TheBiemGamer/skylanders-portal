@@ -1,7 +1,8 @@
+#include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <thread>
@@ -364,6 +365,42 @@ int main() {
     CHECK(sources_seen[3] == path_b);
   }
 
+  // A swap while the game watches the portal (Core of Light #60): the old figure is reported as
+  // removing for one status report, a late write still goes to the old figure's own file, then the
+  // new figure comes in as added and takes the writes.
+  {
+    SoftwarePortal p;
+    std::vector<std::optional<std::filesystem::path>> sources_seen;
+    p.SetWriteCallback([&](int, const FigureData&, const std::optional<std::filesystem::path>& source) {
+      sources_seen.push_back(source);
+    });
+    const std::filesystem::path path_a = "figure_a.dump";
+    const std::filesystem::path path_b = "figure_b.dump";
+    p.Write(Cmd({'A', 0x01}));
+    p.Read();  // the 'A' reply
+    p.PlaceFigure(0, pattern(), path_a);
+    for (int i = 0; i < 20; ++i) p.Read();  // past the "added" reports
+    p.PlaceFigure(0, pattern(), path_b);  // swap
+    CHECK(p.Source(0) == path_a);         // still the old figure until it was reported gone
+    p.Write(Cmd({'W', 0x00, 0x01}));      // a late write meant for the old figure
+    p.Read();                             // its reply
+    CHECK(sources_seen.size() == 1 && sources_seen[0] == path_a);
+    Report gone = p.Read();
+    CHECK(gone[0] == 0x53 && (gone[1] & 0x03) == 0x02);  // slot 0 removing
+    Report added = p.Read();
+    CHECK(added[0] == 0x53 && (added[1] & 0x03) == 0x03);  // slot 0 added: the new figure
+    CHECK(p.Source(0) == path_b);
+    p.Write(Cmd({'W', 0x00, 0x01}));
+    p.Read();
+    CHECK(sources_seen.size() == 2 && sources_seen[1] == path_b);
+    // The same file can't go into a second slot, not even while a swap to it is pending.
+    p.PlaceFigure(1, pattern(), path_a);
+    for (int i = 0; i < 20; ++i) p.Read();
+    p.PlaceFigure(1, pattern(), path_b);  // path_b is in slot 0
+    CHECK(p.Source(1) == path_a);
+    CHECK(!p.PlaceFigure(2, pattern(), path_a));
+  }
+
   // The overlay thread and the game thread use the portal at the same time.
   {
     SoftwarePortal p;
@@ -412,87 +449,6 @@ int main() {
     CHECK(!p.Source(3).has_value());  // removed: forgotten, not just the figure
   }
 
-  // The same file can't be on the portal twice: both copies would save over each other.
-  {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / L"sp_portal_same_file";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    const fs::path a = dir / L"a.dump";
-    const fs::path b = dir / L"b.dump";
-    std::ofstream(a, std::ios::binary) << "x";
-    std::ofstream(b, std::ios::binary) << "x";
-
-    SoftwarePortal p;
-    CHECK(p.SlotWithSource(a) == -1);
-    CHECK(p.PlaceFigure(0, pattern(), a));
-    CHECK(p.SlotWithSource(a) == 0);
-    CHECK(p.SlotWithSource(dir / L"." / L"a.dump") == 0);  // same file, other spelling
-    CHECK(!p.PlaceFigure(1, pattern(), a));                // refused, slot 1 stays empty
-    CHECK(!p.HasFigure(1));
-    CHECK(!p.PlaceFigure(1, pattern(), dir / L"." / L"a.dump"));
-    CHECK(p.PlaceFigure(1, pattern(), b));  // another file is fine
-    CHECK(p.PlaceFigure(0, pattern(), a));  // putting it back on its own slot is fine
-    CHECK(p.PlaceFigure(2, pattern()));     // figures without a file never clash
-    CHECK(p.PlaceFigure(3, pattern()));
-    p.RemoveFigure(0);
-    CHECK(p.PlaceFigure(4, pattern(), a));  // free again once taken off
-    fs::remove_all(dir);
-  }
-
-  // Swapping figures while the game is running: the game first sees the slot as removing, then as
-  // added, like taking a toy off a real portal and putting another on. Writes in between were
-  // meant for the old figure and are refused, so they never reach the new figure or its file.
-  {
-    SoftwarePortal p;
-    std::vector<std::pair<std::optional<std::filesystem::path>, uint8_t>> saved;
-    p.SetWriteCallback([&](int, const FigureData& d,
-                           const std::optional<std::filesystem::path>& source) {
-      saved.emplace_back(source, d[1 * kBlockSize]);
-    });
-    p.Write(Cmd({'A', 0x01}));
-    p.Read();  // 'A' reply
-    FigureData old_fig{}, new_fig{};
-    old_fig[0] = 0xAA;
-    new_fig[0] = 0xBB;
-    p.PlaceFigure(0, old_fig, std::filesystem::path("old.dump"));
-    for (int i = 0; i < 10; ++i) p.Read();  // settle to ready
-
-    p.PlaceFigure(0, new_fig, std::filesystem::path("new.dump"));
-    Report w = Cmd({'W', 0x00, 0x01});
-    w[3] = 0x77;
-    p.Write(w);  // in flight for the old figure
-    Report w_reply = p.Read();
-    CHECK(w_reply[0] == 0x57 && (w_reply[1] & 0x10) == 0);  // refused
-    CHECK(saved.empty());
-
-    Report removing = p.Read();
-    CHECK(removing[0] == 0x53 && (removing[1] & 0x03) == 2);  // removing
-    Report added = p.Read();
-    CHECK(added[0] == 0x53 && (added[1] & 0x03) == 3);  // added
-    CHECK(p.Figure(0) && (*p.Figure(0))[0] == 0xBB);
-    CHECK(p.Source(0) == std::filesystem::path("new.dump"));
-
-    p.Write(w);  // now meant for the new figure
-    CHECK((p.Read()[1] & 0x10) != 0);
-    CHECK(saved.size() == 1 && saved[0].first == std::filesystem::path("new.dump") &&
-          saved[0].second == 0x77);
-  }
-
-  // Taking the figure off mid-swap cancels the swap: the slot ends up empty.
-  {
-    SoftwarePortal p;
-    p.Write(Cmd({'A', 0x01}));
-    p.Read();
-    p.PlaceFigure(0, pattern());
-    for (int i = 0; i < 10; ++i) p.Read();
-    p.PlaceFigure(0, pattern());
-    p.RemoveFigure(0);
-    CHECK((p.Read()[1] & 0x03) == 2);  // removing
-    CHECK((p.Read()[1] & 0x03) == 0);  // empty, the new figure never arrives
-    CHECK(!p.HasFigure(0));
-  }
-
   // 'J' (Trap Team portal sync) is answered with a 4A report; 'L' (side lights) gets none.
   {
     SoftwarePortal portal;
@@ -529,39 +485,88 @@ int main() {
     CHECK(sink.got.size() == 60);
   }
 
-  // A figure still arriving: blocks there are read at once, a read of a later one is held (no
-  // reply, no status) until FillFigure has it; writes to blocks not there yet are refused.
+  // A loading copy (the hybrid bridge's, still being read from a real portal): a read of a block it
+  // has is answered at once; one of a missing block waits, and so does every reply behind it (a
+  // real portal answers in order), with nothing at all from the portal meanwhile; FillBlock answers
+  // it.
+  {
+    SoftwarePortal portal;
+    portal.Write(Cmd({'A', 0x01}));
+    CHECK(portal.Read()[0] == 0x41);
+    FigureData data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i / kBlockSize);
+    FigureData partial{};
+    std::copy_n(data.begin(), 8 * kBlockSize, partial.begin());
+    std::bitset<kBlockCount> known;
+    for (size_t b = 0; b < 8; ++b) known.set(b);
+    CHECK(portal.PlaceLoadingFigure(2, partial, known, std::nullopt));
+    CHECK(portal.IsLoading(2));
+    CHECK(!portal.PlaceLoadingFigure(2, partial, known, std::nullopt));  // only into an empty slot
+    portal.Write(Cmd({'Q', 0x22, 5}));
+    Report r = portal.Read();
+    CHECK(r[0] == 0x51 && r[1] == 0x12 && r[2] == 5 && r[3] == 5);
+    portal.Write(Cmd({'Q', 0x22, 30}));
+    portal.Write(Cmd({'R'}));  // its reply comes after the read's
+    CHECK(portal.Read()[0] == 0);
+    CHECK(portal.Read()[0] == 0);
+    CHECK(portal.WantedBlock(2) == 30);
+    CHECK(!portal.WantedBlock(3));
+    CHECK(!portal.FillBlock(2, 5, std::span<const uint8_t>(data.data() + 5 * kBlockSize, kBlockSize)));  // has it
+    CHECK(portal.FillBlock(2, 30, std::span<const uint8_t>(data.data() + 30 * kBlockSize, kBlockSize)));
+    r = portal.Read();
+    CHECK(r[0] == 0x51 && r[1] == 0x12 && r[2] == 30 && r[3] == 30);
+    CHECK(portal.Read()[0] == 0x52);
+    CHECK(!portal.WantedBlock(2));
+    // The game's write to a missing block stays: the toy's older block doesn't replace it. Nothing is
+    // saved (no source in the callback) before the copy is whole.
+    std::vector<bool> with_source;
+    portal.SetWriteCallback([&](int, const FigureData&, const std::optional<std::filesystem::path>& source) {
+      with_source.push_back(source.has_value());
+    });
+    Report w = Cmd({'W', 0x02, 40});
+    std::fill(w.begin() + 3, w.begin() + 3 + kBlockSize, uint8_t(0xEE));
+    portal.Write(w);
+    CHECK(portal.Read()[0] == 0x57);
+    CHECK(!portal.FillBlock(2, 40, std::span<const uint8_t>(data.data() + 40 * kBlockSize, kBlockSize)));
+    CHECK(portal.Figure(2) && (*portal.Figure(2))[40 * kBlockSize] == 0xEE);
+    CHECK(with_source.size() == 1 && !with_source[0]);
+    // Whole once every block is there and the saved data is still the current data.
+    for (int b = 8; b < int(kBlockCount); ++b) {
+      portal.FillBlock(2, b, std::span<const uint8_t>(data.data() + size_t(b) * kBlockSize, kBlockSize));
+    }
+    FigureData saved = *portal.Figure(2);
+    FigureData stale = saved;
+    stale[100] ^= 0xFF;
+    CHECK(!portal.FinishLoading(2, stale));  // a write came in after that was saved
+    CHECK(portal.IsLoading(2));
+    CHECK(portal.FinishLoading(2, saved));
+    CHECK(!portal.IsLoading(2));
+  }
+
+  // A loading copy taken off, or replaced: its waiting reads are answered as finding no figure. One
+  // that waits too long (the real portal stopped answering) is answered as a failed read.
   {
     SoftwarePortal portal;
     portal.Write(Cmd({'A', 0x01}));
     portal.Read();
-    FigureData full{};
-    for (size_t i = 0; i < full.size(); ++i) full[i] = static_cast<uint8_t>(i / kBlockSize + 1);
-    CHECK(portal.PlaceArrivingFigure(2, full, 2));
-    CHECK(!portal.PlaceArrivingFigure(2, full, 2));  // the slot holds a figure
-    portal.Write(Cmd({'Q', 2, 1}));
+    std::bitset<kBlockCount> known;
+    known.set(0);
+    known.set(1);
+    CHECK(portal.PlaceLoadingFigure(4, FigureData{}, known, std::nullopt));
+    portal.Write(Cmd({'Q', 0x24, 9}));
+    CHECK(portal.Read()[0] == 0);
+    CHECK(portal.RemoveFigure(4));
     Report r = portal.Read();
-    CHECK(r[0] == 0x51 && r[1] == 0x12 && r[2] == 1 && r[3] == 2);
-    portal.Write(Cmd({'Q', 2, 5}));
+    CHECK(r[0] == 0x51 && r[1] == 0x04 && r[2] == 9);  // no figure flag
+    CHECK(!portal.IsLoading(4));
+
+    CHECK(portal.PlaceLoadingFigure(6, FigureData{}, known, std::nullopt));
+    portal.Write(Cmd({'Q', 0x26, 12}));
     CHECK(portal.Read()[0] == 0);
-    CHECK(portal.Read()[0] == 0);
-    portal.Write(Cmd({'W', 2, 9}));  // a block not there yet
-    CHECK(portal.FillFigure(2, full, 6));
+    std::this_thread::sleep_for(SoftwarePortal::kReadHoldLimit + std::chrono::milliseconds(50));
     r = portal.Read();
-    CHECK(r[0] == 0x51 && r[1] == 0x12 && r[2] == 5 && r[3] == 6);
-    r = portal.Read();
-    CHECK(r[0] == 0x57 && r[1] == 0x02 && r[2] == 9);
-    // Taken off while a read is held: the read is refused.
-    portal.Write(Cmd({'Q', 2, 40}));
-    CHECK(portal.Read()[0] == 0);
-    CHECK(portal.RemoveFigure(2));
-    r = portal.Read();
-    CHECK(r[0] == 0x51 && r[1] == 0x02 && r[2] == 40);
-    // A whole figure placed into that slot again reads normally.
-    CHECK(portal.PlaceFigure(2, full));
-    portal.Write(Cmd({'Q', 2, 63}));
-    r = portal.Read();
-    CHECK(r[0] == 0x51 && r[1] == 0x12 && r[2] == 63 && r[3] == 64);
+    CHECK(r[0] == 0x51 && r[1] == 0x06 && r[2] == 12);
+    CHECK(portal.IsLoading(6));  // still loading: the game asks again
   }
 
   return Finish("software_portal");

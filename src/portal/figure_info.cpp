@@ -26,9 +26,11 @@ struct CharacterElement {
 // earlier games' characters already here: all 196 that Trap Team's scenes have, and 118 of the 119
 // in SuperChargers' toy data, agree; the other was Crypt Crusher, which matched Crusher (Earth)
 // and is Undead in the game's data, so it is listed now. The Nintendo characters and their
-// vehicles are not on the Xbox 360 discs; theirs are the figures' (Hammer Slam Bowser and the Clown
-// Cruiser Fire, Turbo Charge Donkey Kong and the Barrel Blaster Life). Kaos (Imaginators) has an
-// element of his own the menu doesn't list.
+// vehicles are not on the Xbox 360 discs. The drivers' are the figures' (Hammer Slam Bowser Fire,
+// Turbo Charge Donkey Kong Life); their vehicles have elements of their own, unlike every other
+// SuperChargers pair: the Clown Cruiser Air, the Barrel Blaster Tech (CoL #56, a player's note,
+// matching DarkSpyro's SuperChargers lists). Kaos (Imaginators) has an
+// element of his own, kKaos (since 2026-12-02; the Kaos traps by TrapElement).
 constexpr CharacterElement kCharacters[] = {
     // Spyro's Adventure
     {"Spyro", Element::kMagic},           {"Voodood", Element::kMagic},
@@ -103,6 +105,9 @@ constexpr CharacterElement kCharacters[] = {
     {"Drobit", Element::kTech},           {"Hijinx", Element::kUndead},
     {"Pet Vac", Element::kAir},           {"Small Fry", Element::kFire},
     {"Spry", Element::kMagic},
+    // Weeruptor: without its own entry, "Weeruptor Mini" matched Eruptor (the longest name inside it)
+    // and counted as an Eruptor (2026-11-13).
+    {"Weeruptor", Element::kFire},
     // SuperChargers
     {"Astroblast", Element::kLight},      {"Dive-Clops", Element::kWater},
     {"Fiesta", Element::kUndead},         {"Hammer Slam Bowser", Element::kFire},
@@ -111,8 +116,8 @@ constexpr CharacterElement kCharacters[] = {
     {"Splat", Element::kMagic},           {"Stormblade", Element::kAir},
     {"Thrillipede", Element::kLife},      {"Turbo Charge Donkey Kong", Element::kLife},
     // SuperChargers vehicles
-    {"Barrel Blaster", Element::kLife},   {"Burn-Cycle", Element::kFire},
-    {"Buzz Wing", Element::kLife},        {"Clown Cruiser", Element::kFire},
+    {"Barrel Blaster", Element::kTech},   {"Burn-Cycle", Element::kFire},
+    {"Buzz Wing", Element::kLife},        {"Clown Cruiser", Element::kAir}, 
     {"Crypt Crusher", Element::kUndead},  {"Dive Bomber", Element::kWater},
     {"Gold Rusher", Element::kTech},      {"Hot Streak", Element::kFire},
     {"Jet Stream", Element::kAir},        {"Reef Ripper", Element::kWater},
@@ -138,6 +143,9 @@ constexpr CharacterElement kCharacters[] = {
     {"Golden Queen", Element::kEarth},    {"Grave Clobber", Element::kWater},
     {"Hood Sickle", Element::kDark},      {"Pain-Yatta", Element::kMagic},
     {"Tae Kwon Crow", Element::kFire},    {"Wolfgang", Element::kUndead},
+    // Kaos, of his own Kaos element (a character so the Soul Gem run has a name for him: Core of
+    // Light #71, 2026-12-02, he started unlocked; his gem is in the Lair of Kaos).
+    {"Kaos", Element::kKaos},
 };
 
 // Imaginators' creation crystals by toy id: their names ("Cy", "Legendary Life Knight") don't
@@ -174,6 +182,13 @@ bool IsCharacterCategory(std::string_view category) {
 // The character entry whose name the figure's name contains; the longest match wins, so a variant
 // name that happens to contain a shorter name as well still maps to its own character.
 const CharacterElement* FindCharacter(const SkylanderInfo& sky) {
+  // An unreleased figure is the character of the released one with its id (Instant Food Fight is
+  // Food Fight, the game goes by the id), so it gets that character's name and element everywhere
+  // (Core of Light #194); one without a released twin (Debug Minion) has none.
+  if (sky.category == "Unreleased") {
+    const SkylanderInfo* twin = ReleasedTwin(sky);
+    return twin ? FindCharacter(*twin) : nullptr;
+  }
   if (!IsCharacterCategory(sky.category)) {
     return nullptr;
   }
@@ -216,7 +231,8 @@ Element TrapElement(const SkylanderInfo& sky) {
     case 217: return Element::kLife;
     case 218: return Element::kDark;
     case 219: return Element::kLight;
-    default: return Element::kNone;  // 220: the Kaos traps
+    case 220: return Element::kKaos;  // the Kaos traps
+    default: return Element::kNone;
   }
 }
 
@@ -275,6 +291,8 @@ std::string_view ElementName(Element element) {
       return "Light";
     case Element::kDark:
       return "Dark";
+    case Element::kKaos:
+      return "Kaos";
     case Element::kNone:
       break;
   }
@@ -312,6 +330,17 @@ std::string_view SwapperBaseName(const SkylanderInfo& sky) {
     }
   }
   return name;
+}
+
+std::optional<size_t> OtherHalfFor(const SkylanderInfo& real,
+                                   const std::vector<const SkylanderInfo*>& placement) {
+  const SwapperHalf half = GetSwapperHalf(real);
+  if (half == SwapperHalf::kNone) return std::nullopt;
+  const SwapperHalf wanted = half == SwapperHalf::kTop ? SwapperHalf::kBottom : SwapperHalf::kTop;
+  for (size_t i = 0; i < placement.size(); ++i) {
+    if (placement[i] && GetSwapperHalf(*placement[i]) == wanted) return i;
+  }
+  return std::nullopt;
 }
 
 std::string DisplayName(std::string_view catalog_name) {

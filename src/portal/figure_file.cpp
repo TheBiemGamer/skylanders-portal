@@ -1,8 +1,7 @@
 #include "portal/figure_file.h"
 
-#include "portal/figure_crypto.h"
-
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <random>
@@ -26,10 +25,18 @@ std::optional<FigureData> LoadFigureFile(const std::filesystem::path& path) {
 }
 
 bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data) {
-  std::filesystem::path tmp = path;
-  tmp += L".tmp";
+  // Random per-call sibling name opened exclusively with C++23 ios::noreplace (O_CREAT|O_EXCL on
+  // POSIX, CREATE_NEW on Windows) so a planted "<path>.tmp" symlink cannot be followed to
+  // overwrite another file, while keeping the rename atomic on the same filesystem.
+  std::random_device rd;
+  std::seed_seq seed{rd(), rd(), rd(), rd()};
+  std::mt19937_64 rng(seed);
+  char name[48];
+  std::snprintf(name, sizeof(name), "figure-%016llx%016llx.tmp",
+                static_cast<unsigned long long>(rng()), static_cast<unsigned long long>(rng()));
+  const std::filesystem::path tmp = path.parent_path() / std::filesystem::path(name);
   {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    std::ofstream out(tmp, std::ios::binary | std::ios::noreplace);
     if (!out) return false;
     out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
     if (!out.good()) {
@@ -49,11 +56,32 @@ bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& d
   return true;
 }
 
+namespace {
+
+// The extension in lower case, without the dot ("dump", "sky"); ASCII only, as the ones compared.
+std::string LowerExtension(const std::filesystem::path& path) {
+  std::string ext;
+  for (const char32_t c : path.extension().u32string()) {
+    if (c == U'.') continue;
+    ext += c < 0x80 ? char(c >= U'A' && c <= U'Z' ? c - U'A' + U'a' : c) : '?';
+  }
+  return ext;
+}
+
+}  // namespace
+
+bool IsFigureFileName(const std::filesystem::path& path) {
+  const std::string ext = LowerExtension(path);
+  return ext == "dump" || ext == "sky" || ext == "bin" || ext == "dmp";
+}
+
 std::filesystem::path FigureBackupDir(const std::filesystem::path& file, const std::filesystem::path& figures_dir) {
   std::error_code ec;
   std::filesystem::path rel = std::filesystem::relative(file, figures_dir, ec);
   if (ec || rel.empty() || *rel.begin() == "..") rel = std::filesystem::path("Other") / file.filename();
+  const std::string ext = LowerExtension(rel);
   rel.replace_extension();
+  if (!ext.empty() && ext != "dump") rel += " (" + ext + ")";
   return figures_dir.parent_path() / "Backups" / "Figures" / rel;
 }
 
@@ -119,6 +147,17 @@ bool RestoreFigureBackup(const std::filesystem::path& backup, const std::filesys
 
 namespace {
 
+uint16_t Crc16Ccitt(const uint8_t* data, size_t size, uint16_t crc) {
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= static_cast<uint16_t>(data[i]) << 8;
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
+                            : static_cast<uint16_t>(crc << 1);
+    }
+  }
+  return crc;
+}
+
 void WriteU16LE(FigureData& data, size_t offset, uint16_t value) {
   data[offset] = static_cast<uint8_t>(value & 0xFF);
   data[offset + 1] = static_cast<uint8_t>(value >> 8);
@@ -134,11 +173,6 @@ uint16_t ReadFigureVariant(const FigureData& data) {
   return static_cast<uint16_t>(data[0x1C] | (static_cast<uint16_t>(data[0x1D]) << 8));
 }
 
-bool HasValidHeaderCrc(const FigureData& data) {
-  const uint16_t stored = static_cast<uint16_t>(data[0x1E] | (data[0x1F] << 8));
-  return stored == FigureCrc16(data.data(), 0x1E);
-}
-
 FigureData CreateBlankFigure(uint16_t id, uint16_t variant, std::array<uint8_t, 4> serial) {
   FigureData data{};
   data[0] = serial[0];
@@ -151,7 +185,7 @@ FigureData CreateBlankFigure(uint16_t id, uint16_t variant, std::array<uint8_t, 
   data[7] = 0x0F;
   WriteU16LE(data, 0x10, id);
   WriteU16LE(data, 0x1C, variant);
-  const uint16_t crc = FigureCrc16(data.data(), 0x1E);
+  const uint16_t crc = Crc16Ccitt(data.data(), 0x1E, 0xFFFF);
   WriteU16LE(data, 0x1E, crc);
   // Little-endian bytes of the sector-trailer access-bit constants (0x690F0F0F for sector 0,
   // 0x69080F7F for sectors 1-15) -- these are raw memcpy'd bytes of a native uint32_t, not the

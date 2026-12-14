@@ -47,6 +47,10 @@ int main() {
     CHECK(dir == data / L"Backups" / L"Figures" / L"Giants" / L"Tree Rex");
     CHECK(FigureBackupDir(fs::temp_directory_path() / L"Loose.dump", data / L"Figures") ==
           data / L"Backups" / L"Figures" / L"Other" / L"Loose");
+    // An emulator's "Tree Rex.sky" next to "Tree Rex.dump" keeps its own backups.
+    CHECK(FigureBackupDir(data / L"Figures" / L"Giants" / L"Tree Rex.SKY", data / L"Figures") ==
+          data / L"Backups" / L"Figures" / L"Giants" / L"Tree Rex (sky)");
+    CHECK(FigureBackupDir(data / L"Figures" / L"Giants" / L"Tree Rex.DUMP", data / L"Figures") == dir);
     // Twelve copies with sortable names: the newest ten stay.
     for (int i = 0; i < 12; ++i) {
       const std::string name = "2026-11-02 15-00-" + std::string(i < 10 ? "0" : "") + std::to_string(i) + ".dump";
@@ -235,19 +239,6 @@ int main() {
     CHECK(ReadFigureVariant(d) == 0x1602);
   }
 
-  // HasValidHeaderCrc: a blank figure passes; one changed byte in block 0 or the CRC fails it.
-  {
-    FigureData d = CreateBlankFigure(112, 0, {0x11, 0x22, 0x33, 0x44});
-    CHECK(HasValidHeaderCrc(d));
-    FigureData bad_id = d;
-    bad_id[0x10] ^= 0x01;
-    CHECK(!HasValidHeaderCrc(bad_id));
-    FigureData bad_crc = d;
-    bad_crc[0x1F] ^= 0x01;
-    CHECK(!HasValidHeaderCrc(bad_crc));
-    CHECK(!HasValidHeaderCrc(FigureData{}));
-  }
-
   // CreateBlankFigure (fixed-serial overload) produces the exact byte layout from the design spec.
   {
     FigureData d = CreateBlankFigure(112, 0, {0x11, 0x22, 0x33, 0x44});
@@ -338,6 +329,44 @@ int main() {
     CHECK(loaded.has_value() && *loaded == data);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+  }
+
+  // Random exclusive temp name: a symlink planted at the old predictable "<path>.tmp" is neither
+  // followed nor removed, and no stray temp file remains after save.
+  {
+    const fs::path dir = fs::temp_directory_path() / L"gr_figure_atomic";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path p = dir / L"figure.dump";
+    const fs::path victim = dir / L"victim.bin";
+    { std::ofstream out(victim, std::ios::binary); out << "untouched"; }
+    const fs::path planted = dir / L"figure.dump.tmp";
+    bool linked = false;
+#ifndef _WIN32
+    fs::create_symlink(victim, planted, ec);
+    linked = !ec;
+#endif
+    FigureData d{};
+    for (size_t i = 0; i < d.size(); ++i) d[i] = static_cast<uint8_t>(i * 7 + 1);
+    CHECK(SaveFigureFileAtomic(p, d));
+    auto loaded = LoadFigureFile(p);
+    CHECK(loaded.has_value() && *loaded == d);
+    if (linked) {
+      CHECK(fs::is_symlink(planted));
+      std::ifstream in(victim, std::ios::binary);
+      std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      CHECK(content == "untouched");
+      fs::remove(planted, ec);
+    }
+    fs::remove(victim, ec);
+    size_t entries = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      ++entries;
+      CHECK(entry.path() == p);
+    }
+    CHECK(entries == 1);
+    fs::remove_all(dir, ec);
   }
   return Finish("figure_file");
 }

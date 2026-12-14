@@ -2,11 +2,12 @@
 
 #include <array>
 #include <atomic>
-#include <deque>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -26,18 +27,25 @@ class WinUsbPortalIo;
 // A small set of VID/PID pairs known to be a real Skylanders Portal of Power, matching Cemu's own
 // nsyshid whitelist for this device family (read for this fact only, not copied code).
 //
-// Only the Wii U portal (1430:0150) has actually been tested. The Xbox 360 portal (1430:1F17) is
-// whitelisted on the same basis Cemu whitelists it, but this project has no such hardware to
-// verify against -- it may use a different report size or need a different command mechanism
-// than what was found for the Wii U portal.
+// Only the Wii U portal (1430:0150) has actually been tested (docs/architecture.md, "Portal
+// layering"). The Xbox 360 portal (1430:1F17) is whitelisted on the same basis Cemu whitelists it,
+// but this project has no such hardware to verify against -- it may use a different report size or
+// need a different command mechanism than what was found for the Wii U portal.
 inline constexpr std::pair<uint16_t, uint16_t> kKnownPortals[] = {
     {0x1430, 0x0150},  // Wii U Skylanders portal -- tested, works
     {0x1430, 0x1F17},  // Xbox 360 Skylanders portal -- untested
 };
 
+// When a portal (vendor 1430) is plugged in with a driver the game can't open, that driver as a
+// player knows it ("libusbK" or "libusb-win32" from Zadig, "Xbox 360 controller" for a 360
+// portal on xusb22), else nullptr. Known once the first UsbPortal listed the devices (Windows
+// only); any thread. SSARecomp #13: a PS4 portal on libusbK got only the game's "Can't find the
+// Portal of Power".
+const char* UnusablePortalDriver();
+
 // A real, physical Portal of Power, opened over USB HID via hidapi -- no WinUSB/Zadig driver
 // replacement needed; hid_send_output_report() reaches the device through the stock HID class
-// driver.
+// driver (docs/portal-protocol.md).
 //
 // Commands go out via hid_send_output_report() (a HID SET_REPORT control transfer) -- not
 // hid_write(), which prefers this device's interrupt OUT endpoint and is silently ignored by its
@@ -62,6 +70,26 @@ class UsbPortal final : public PortalDevice {
   // Repacks speaker audio into the portal's 64-byte packets and queues them for the audio writer
   // thread; never blocks the caller.
   void WriteAudio(std::span<const int16_t> pcm) override;
+  // Speaker pacing (portal_speaker_pacing): 0 sends each packet as soon as it is queued (as always);
+  // N > 0 starts a sound with N packets (N x 4 ms) sent at once, then one packet every 4 ms, so the
+  // game's uneven frames (up to ~12 ms apart instead of 7.5) don't leave the portal's buffer empty.
+  void SetAudioPacing(int lead_packets) { audio_pacing_lead_.store(lead_packets < 0 ? 0 : lead_packets); }
+  // portal_speaker_hid_split: on the HID driver each 64-byte sound packet goes out as two 32-byte reports,
+  // the size the portal's HID description gives its output reports, instead of one 64-byte write. Core of
+  // Light #153/#154: a Traptanium speaker sounded choppy on HID and clean on WinUSB, whose interrupt writes
+  // take the 64 bytes as they are; on HID the driver took 33 of the 65 bytes, with the split it played clean.
+  // Since 2026-11-26 the writer switches to the split by itself after such a write (HidSpeakerWriteTookHalf),
+  // so the setting only starts with it. No effect on WinUSB.
+  void SetAudioHidSplit(bool split) { audio_hid_split_.store(split); }
+
+  // The speaker took no sound; callers send it to the PC instead.
+  bool SpeakerGaveUp() const { return speaker_health_.GaveUp(); }
+
+  // Turns off every light the game set on this portal ('C', and the Traptanium sides' 'J' and trap
+  // light 'L'): each such command once more with its colour, brightness and time zeroed. For closing
+  // the game: a portal keeps its lights, and the games before Trap Team never send 'L', so a trap
+  // light Trap Team left on stayed on in them (Core of Light #153). Returns how many went out.
+  int LightsOff();
 
   // Best-effort status, derived by passively observing replies that already flow through Read()
   // as part of relaying the game's own polling -- no extra USB traffic, no separate poller thread
@@ -71,6 +99,7 @@ class UsbPortal final : public PortalDevice {
   //
   // Tracked per slot (0-15, matching kMaxFigures): a real portal can hold more than one figure at
   // once (Giants supports 2-player co-op plus items), so slot 0 alone is not the whole picture.
+  bool FigurePresent() const;                // true if any slot holds a figure
   std::vector<int> PresentSlots() const;      // every slot index that currently holds a figure
   std::optional<std::pair<uint16_t, uint16_t>> DetectedIdVariant(int slot) const;
   bool HadError() const { return write_error_logged_.load() || read_error_logged_.load(); }
@@ -79,10 +108,10 @@ class UsbPortal final : public PortalDevice {
   // happened that the device is very likely physically unplugged. IsOpen() alone can't tell this:
   // it only reflects whether hid_open() succeeded back at construction, not whether the device is
   // still there now -- a real disconnect leaves device_ non-null but every further hid call
-  // failing. Used by the hot-plug wrapper in portal_rex.cpp to decide when to retry.
+  // failing. Used by the hot-plug wrapper in portal_hook.cpp to decide when to retry.
   bool SeemsDisconnected() const { return consecutive_errors_.load() >= kDisconnectThreshold; }
 
-  // Best-effort full figure data for `slot`, built the same passive way as PresentSlots/
+  // Best-effort full figure data for `slot`, built the same passive way as FigurePresent/
   // DetectedIdVariant above -- assembled from whichever blocks the game's own polling has already
   // read, never by actively polling the device ourselves. Returns nullopt until every block
   // ParseFigureStats (figure_stats.h) needs (0x00, 0x01, 0x08, 0x0A, 0x0C) has been seen at least
@@ -111,9 +140,39 @@ class UsbPortal final : public PortalDevice {
   std::thread audio_thread_;          // started on the first WriteAudio
   std::once_flag audio_thread_started_;
   std::atomic<bool> audio_stopping_{false};
+  std::atomic<int> audio_pacing_lead_{0};  // SetAudioPacing
+  std::atomic<bool> audio_hid_split_{false};  // SetAudioHidSplit
+  bool audio_first_write_logged_ = false;     // writer thread only
+  // Speaker packets the full queue dropped (oldest first), as last logged, and when the next line may come (writer
+  // thread only; NoteDroppedAudio).
+  size_t audio_dropped_logged_ = 0;
+  std::chrono::steady_clock::time_point audio_drop_log_next_{};
+  void NoteDroppedAudio(bool now_or_never = false);
+  void WriteAudioPacket(const AudioPacket& packet);  // io_mutex_ only when audio_device_ didn't open
+  void OpenAudioHandle();                             // writer thread, once
+  SpeakerWriteHealth speaker_health_;
+  // The speaker's own handle to the HID portal (OpenAudioHandle; Core of Light #102), or nullptr: then
+  // the writes share device_ under io_mutex_. Writer thread only, closed by the destructor after the join.
+  hid_device* audio_device_ = nullptr;
+  // The first kAudioWritesTimed speaker writes' times, logged once (writer thread only).
+  static constexpr int kAudioWritesTimed = 500;
+  int audio_writes_timed_ = 0;
+  double audio_write_ms_sum_ = 0;
+  double audio_write_ms_max_ = 0;
   Report ReceiveRaw();                 // unlocked -- callers hold io_mutex_
 
   std::mutex io_mutex_;  // serializes every raw HID transfer: Write(), Read(), DumpFigure()
+  // The lights the game set (LightsOff): the command and, for J and L, its side byte; whether each is
+  // on now, and how many on/off lines went to the log (Write). Under io_mutex_.
+  std::vector<std::pair<uint8_t, uint8_t>> lights_used_;
+  std::vector<char> lights_on_;
+  std::vector<std::array<uint8_t, 8>> lights_last_;  // each light's last command, for the trap light's every change
+  int light_lines_ = 0;
+  static constexpr int kLightLines = 300;
+  // The trap light's value changes (Write): their own lines, at most one per 50 ms.
+  int trap_lines_ = 0;
+  std::chrono::steady_clock::time_point trap_logged_{};
+  static constexpr int kTrapLines = 600;
   // The game's commands and what it got back, in plain lines for a player's log (traffic_log.h).
   PortalTrafficLog traffic_;
 
@@ -145,9 +204,14 @@ class UsbPortal final : public PortalDevice {
   // instead of touching real hardware for it (see DumpFigure's own comment for why).
   std::atomic<int> dumping_slot_{-1};
   std::atomic<bool> last_active_{true};    // last real 'active' status byte seen
+  // A portal from before Trap Team (ready reply 52 01 xx, reported to the game as 52 02 1B): the
+  // newer games' side lights go to it as its one colour (old_portal_light.h).
+  std::atomic<bool> old_portal_{false};
   std::atomic<uint8_t> status_counter_{0};  // running counter for synthetic status frames
-  // Read()'s drained input (see Read()); guarded by io_mutex_. Per portal, so a replugged portal
-  // never passes on replies queued from the old one.
+
+  // Read()'s queue, guarded by io_mutex_: command replies in order, status frames collapsed to the
+  // newest. In the object, not in function statics, so a portal plugged back in (a new UsbPortal)
+  // doesn't pass on what the old one had queued (Core of Light #60, TheBiemGamer).
   std::deque<Report> pending_replies_;
   Report newest_status_{};
   bool have_status_ = false;

@@ -1,9 +1,8 @@
 #include "portal/usb/usb_portal.h"
 
+#include "portal/figure_crypto.h"
+#include "portal/old_portal_light.h"
 #include "portal/usb/winusb_portal_io.h"
-
-#include "portal/figure_file.h"
-#include "portal/text.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,13 +30,40 @@ namespace skylanders::portal {
 
 namespace {
 
+// UnusablePortalDriver's answer, set by LogPortalDrivers; a string literal, so no lock.
+std::atomic<const char*> g_unusable_driver{nullptr};
 
-// hid_error() returns a UTF-16 string on Windows (wchar_t and char16_t are the same width there,
-// just distinct types) -- narrow it for REXLOG, which expects UTF-8.
+
+// hid_error() returns a wide string whose encoding matches Windows UTF-16 (wchar_t is 16-bit) or
+// POSIX UTF-32 (wchar_t is 32-bit) -- narrow it for REXLOG, which expects UTF-8.
 std::string HidErrorUtf8(hid_device* device) {
   const wchar_t* message = hid_error(device);
   if (message == nullptr) return "(no error message)";
-  return rex::string::to_utf8(std::u16string_view(reinterpret_cast<const char16_t*>(message)));
+  if constexpr (sizeof(wchar_t) == 2) {
+    return rex::string::to_utf8(std::u16string_view(reinterpret_cast<const char16_t*>(message)));
+  } else {
+    std::string out;
+    for (const wchar_t* p = message; *p != 0; ++p) {
+      uint32_t cp = static_cast<uint32_t>(*p);
+      if (cp >= 0xD800 && cp <= 0xDFFF || cp > 0x10FFFF) cp = 0xFFFD;
+      if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+      } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      }
+    }
+    return out;
+  }
 }
 
 #ifdef _WIN32
@@ -50,6 +76,15 @@ std::string WideUtf8(const wchar_t* text) {
 // portal usually gets the Xbox controller driver (xusb22) and, after Zadig, WinUSB or libusbK, none
 // of which is a HID device (TrapTeamRecomp #19; Xenia talks to the Xbox 360 portal over WinUSB, its
 // commands start with 0B 14). Hardware ids and driver names only, nothing about the user.
+// A driver service on a vendor 1430 device that neither hidapi (HidUsb) nor WinUsbPortalIo /
+// Xbox360Portal (WinUSB) can open, by the name a player knows it by; nullptr for the others.
+const char* UnusableDriverName(const wchar_t* service) {
+  if (_wcsicmp(service, L"libusbK") == 0) return "libusbK";
+  if (_wcsicmp(service, L"libusb0") == 0) return "libusb-win32";
+  if (_wcsicmp(service, L"xusb22") == 0) return "Xbox 360 controller";
+  return nullptr;
+}
+
 void LogPortalDrivers() {
   HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
   if (set == INVALID_HANDLE_VALUE) return;
@@ -71,6 +106,7 @@ void LogPortalDrivers() {
                                       sizeof(description) - sizeof(wchar_t), nullptr);
     REXLOG_INFO("Portal (usb): USB device {} ({}), driver {}", WideUtf8(ids), WideUtf8(description),
                 service[0] ? WideUtf8(service) : std::string("none"));
+    if (const char* unusable = UnusableDriverName(service)) g_unusable_driver.store(unusable);
     ++found;
   }
   SetupDiDestroyDeviceInfoList(set);
@@ -78,7 +114,21 @@ void LogPortalDrivers() {
 }
 #endif
 
+std::string HexBytes(const uint8_t* data, size_t n) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(n * 3);
+  for (size_t i = 0; i < n; ++i) {
+    if (i) out += ' ';
+    out += kHex[data[i] >> 4];
+    out += kHex[data[i] & 0xF];
+  }
+  return out;
+}
+
 }  // namespace
+
+const char* UnusablePortalDriver() { return g_unusable_driver.load(); }
 
 UsbPortal::UsbPortal() : traffic_("usb", [](const std::string& line) { REXLOG_INFO("{}", line); }) {
   // The USB mode builds a UsbPortal once a second while none opens (portal_rex's hot-plug retry),
@@ -132,6 +182,7 @@ UsbPortal::~UsbPortal() {
   audio_stopping_.store(true);
   audio_queue_.Close();
   if (audio_thread_.joinable()) audio_thread_.join();
+  if (audio_device_ != nullptr) hid_close(audio_device_);
   if (device_ != nullptr) hid_close(device_);
 }
 
@@ -189,13 +240,14 @@ Report UsbPortal::ReceiveRaw() {
       REXLOG_INFO("Portal (usb): 1430:0150 (WinUSB) reply <- {}", HexBytes(report.data(), 16));
     }
     if (report[0] == 0x52 && report[1] == 0x01) {  // an old portal's ready reply, as below
+      old_portal_.store(true);
       report[1] = 0x02;
       report[2] = 0x1B;
     }
     return report;
   }
   // The game polls the read side "continuously (tens of times a second) regardless of whether a
-  // portal answers", synchronously on whatever thread calls into the
+  // portal answers" (docs/portal-protocol.md), synchronously on whatever thread calls into the
   // portal hook -- so every idle poll blocks that thread for however long this timeout is. 1ms is
   // enough for a real device's normal (low-single-digit-ms) reply latency, without making an idle
   // poll itself the bottleneck the way a 50ms timeout did; a genuinely dead device still returns
@@ -224,6 +276,7 @@ Report UsbPortal::ReceiveRaw() {
     if (!logged.exchange(true)) {
       REXLOG_INFO("Portal (usb): old portal (ready reply 52 01 {:02X}), reporting 52 02 1B", report[2]);
     }
+    old_portal_.store(true);
     report[1] = 0x02;
     report[2] = 0x1B;
   }
@@ -236,13 +289,74 @@ void UsbPortal::Write(const Report& report) {
   // reaching real hardware (see DumpFigure's comment).
   if (dumping_slot_.load() >= 0) return;
   if (IsOpen()) traffic_.OnCommand(report);
+  if (report[0] == 'C' || report[0] == 'J' || report[0] == 'L') {
+    const std::pair<uint8_t, uint8_t> light{report[0], report[0] == 'C' ? 0 : report[1]};
+    auto it = std::find(lights_used_.begin(), lights_used_.end(), light);
+    const bool first = it == lights_used_.end();
+    if (first) {
+      lights_used_.push_back(light);
+      lights_on_.push_back(false);
+      lights_last_.push_back({});
+      it = lights_used_.end() - 1;
+    }
+    // Each light going on or off, in the log (Core of Light #153: what Trap Team does with the trap
+    // light while it reads a trap): on = any colour or brightness byte set (C r g b, J side r g b,
+    // L side r g b). Only the changes, at most kLightLines of them, so a fade doesn't fill the log.
+    // The trap light (L side 1) with the changes of its value too, on lines of their own and at most
+    // one per 50 ms: a pulse or a fade the game makes with it never reaches 0 (#153: on a console it
+    // pulses while the villain talks, fades when he's summoned or sent back, and goes off with the trap).
+    const size_t index = size_t(it - lights_used_.begin());
+    const size_t from = report[0] == 'C' ? 1 : 2;
+    const size_t to = report[0] == 'C' ? 4 : 5;
+    const bool on = std::any_of(report.begin() + from, report.begin() + to, [](uint8_t b) { return b != 0; });
+    const bool trap = report[0] == 'L' && report[1] == 1;
+    const bool changed = !std::equal(report.begin(), report.begin() + 8, lights_last_[index].begin());
+    std::copy(report.begin(), report.begin() + 8, lights_last_[index].begin());
+    const auto light_line = [&](const char* last) {
+      REXLOG_INFO("Portal (usb): light {}{} {}: {}{}", char(report[0]),
+                  report[0] == 'C' ? std::string() : " " + std::to_string(report[1]), on ? "on" : "off",
+                  HexBytes(report.data(), 8), last);
+    };
+    const auto now = std::chrono::steady_clock::now();
+    if ((first || on != bool(lights_on_[index])) && light_lines_ < kLightLines) {
+      ++light_lines_;
+      light_line(light_lines_ == kLightLines ? " (the last light line)" : "");
+    } else if (trap && changed && trap_lines_ < kTrapLines && now - trap_logged_ >= std::chrono::milliseconds(50)) {
+      trap_logged_ = now;
+      ++trap_lines_;
+      light_line(trap_lines_ == kTrapLines ? " (the last trap light line)" : "");
+    }
+    lights_on_[index] = on;
+  }
   if (report[0] == 0x57) {  // 'W': write one figure block -- log for offset research.
     const int slot = report[1] & 0x0F;
     const int block = report[2];
     REXLOG_TRACE("Portal figure research: usb slot {} block {} write -> {}", slot, block,
                  HexBytes(&report[3], kBlockSize));
   }
+  // An old portal ignores the Traptanium side lights (J, L) the newer games send it, as they take
+  // it for one (the ready reply above): their side 0 as its one colour, the rest left out. Both
+  // portal modes write through here, Automatic by RealPortalBridge.
+  if (old_portal_.load() && (report[0] == 'J' || report[0] == 'L')) {
+    if (const std::optional<Report> old = LightForOldPortal(report)) SendRaw(*old);
+    return;
+  }
   SendRaw(report);
+}
+
+int UsbPortal::LightsOff() {
+  std::vector<std::pair<uint8_t, uint8_t>> lights;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    lights = lights_used_;
+  }
+  for (const auto& [command, side] : lights) {
+    Report off{};
+    off[0] = command;
+    if (command != 'C') off[1] = side;  // J side r g b time, L side ...: all zero after the side
+    Write(off);
+  }
+  return int(lights.size());
 }
 
 Report UsbPortal::Read() {
@@ -270,7 +384,7 @@ Report UsbPortal::Read() {
   // the HID input queue grows and command replies reach the game seconds late; it then resets the
   // portal every ~20 s and never reads a figure. Drain what is queued: command replies are passed
   // on in order, status frames collapse to the newest one, keeping a slot's "added" state (3) if a
-  // dropped frame had it. All state below is guarded by io_mutex_.
+  // dropped frame had it. The queue (members) is guarded by io_mutex_.
   for (int i = 0; i < 64; ++i) {
     Report r = ReceiveRaw();
     if (r[0] == 0) break;
@@ -313,6 +427,13 @@ Report UsbPortal::Read() {
   return report;
 }
 
+bool UsbPortal::FigurePresent() const {
+  for (int slot = 0; slot < kMaxFigures; ++slot) {
+    if (slot_present_[slot].load()) return true;
+  }
+  return false;
+}
+
 std::vector<int> UsbPortal::PresentSlots() const {
   std::vector<int> slots;
   for (int slot = 0; slot < kMaxFigures; ++slot) {
@@ -331,7 +452,7 @@ void UsbPortal::ObserveReply(const Report& report) {
   // 'S' status frame: 0x53, then 4 bytes of little-endian slot state (2 bits each, slot 0
   // lowest -- up to kMaxFigures slots, matching a real portal holding more than one figure at
   // once, e.g. Giants' 2-player co-op plus items), a counter, and an active flag
-  //
+  // (docs/portal-protocol.md).
   if (report[0] == 0x53) {
     const uint32_t states = static_cast<uint32_t>(report[1]) | (static_cast<uint32_t>(report[2]) << 8) |
                             (static_cast<uint32_t>(report[3]) << 16) |
@@ -417,9 +538,10 @@ std::optional<FigureData> UsbPortal::DumpFigure(int slot, std::string* error) {
           }
           continue;
         }
-        // Check the slot too: a reply to the game's own read of another slot can arrive here.
-        if (reply[0] == 0x51 && (reply[1] & 0x10) != 0 && (reply[1] & 0x0F) == slot &&
-            reply[2] == block) {
+        // This slot's reply to this block: a read the game sent for another slot (a trap, say) just
+        // before the dump began can still be answered now, with the same block number (Core of
+        // Light #60, TheBiemGamer).
+        if (reply[0] == 0x51 && (reply[1] & 0x10) != 0 && (reply[1] & 0x0F) == slot && reply[2] == block) {
           matched = true;
           break;
         }
@@ -431,12 +553,16 @@ std::optional<FigureData> UsbPortal::DumpFigure(int slot, std::string* error) {
       }
       std::copy_n(reply.begin() + 3, kBlockSize, data.begin() + block * kBlockSize);
     }
-    // Inside the lock, so a game write can't arrive while the slot still counts as dumping.
+    // Under the lock: Read() and Write() look at it under the same lock.
     dumping_slot_.store(-1);
+  }
+  // The header (blocks 0 and 1) carries a CRC over its first 30 bytes: a dump that doesn't match
+  // isn't saved as this figure.
+  if (ok && static_cast<uint16_t>(data[0x1E] | (data[0x1F] << 8)) != FigureCrc16(data.data(), 0x1E)) {
+    return Fail("the figure's header didn't check out (CRC); try again");
   }
 
   if (!ok) return Fail("the figure was removed or stopped responding during the dump");
-  if (!HasValidHeaderCrc(data)) return Fail("the dump came back corrupted; try again");
   return data;
 }
 
@@ -455,29 +581,234 @@ std::optional<FigureData> UsbPortal::CachedFigureData(int slot) const {
 
 void UsbPortal::WriteAudio(std::span<const int16_t> pcm) {
   if (!IsOpen()) return;
+  if (SpeakerGaveUp()) return;
   std::call_once(audio_thread_started_,
                  [this] { audio_thread_ = std::thread([this] { AudioWriterLoop(); }); });
   // Never blocks the game thread: full packets go to the writer thread's bounded queue.
   audio_packetizer_.Add(pcm, [this](const AudioPacket& packet) { audio_queue_.Push(packet); });
 }
 
+// The speaker's own handle to the HID portal, opened once by the writer thread (Core of Light #102: a
+// Traptanium portal on the Windows HID driver made Trap Team drop frames while the portal's speaker
+// played, on WinUSB it ran smoothly). A hid_write there waits until the portal takes the packet, and
+// the portal takes them at its playback rate (one per 4 ms), so with one handle under io_mutex_ the
+// game's portal commands waited behind the sound nearly all the time. A second handle to the same
+// device path keeps hidapi's per-handle state (overlapped write, error text) apart, so the writes need
+// no lock, like the WinUSB path's interrupt writes. Windows opens HID devices shared; if the open
+// fails anyway, the writes stay on device_ under io_mutex_ as before.
+void UsbPortal::OpenAudioHandle() {
+  if (winusb_ || device_ == nullptr) return;
+#ifndef _WIN32
+  // Only on Windows, where the HID driver made it necessary. On Linux hidapi's libusb backend (CMakeLists.txt) gives
+  // every open handle its own read thread on the interrupt IN endpoint, so a second handle would take part of the
+  // portal's replies away from device_ (found in a review of Core of Light #128's fix, 2026-11-23; usbfs should refuse
+  // the second claim of the same interface anyway, this doesn't depend on it). The writes share device_ under io_mutex_.
+  REXLOG_INFO("Portal (usb): speaker sound shares the commands' handle");
+  return;
+#endif
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);  // every hidapi call on device_ stays serialized
+    const hid_device_info* info = hid_get_device_info(device_);
+    if (info != nullptr && info->path != nullptr) path = info->path;
+  }
+  if (!path.empty()) audio_device_ = hid_open_path(path.c_str());
+  if (audio_device_ != nullptr) {
+    REXLOG_INFO("Portal (usb): speaker sound on its own handle");
+  } else {
+    REXLOG_INFO("Portal (usb): speaker sound shares the commands' handle (a second open failed)");
+  }
+}
+
 // Speaker audio goes out on the interrupt OUT endpoint (hid_write), unlike commands, which the
-// firmware only accepts as SET_REPORT (hid_send_output_report, see SendRaw). PopWait also returns
-// nullopt on a timeout, so the loop only ends once the destructor sets audio_stopping_.
+// firmware only accepts as SET_REPORT (hid_send_output_report, see SendRaw).
+void UsbPortal::WriteAudioPacket(const AudioPacket& packet) {
+  bool ok = false;
+  if (winusb_) {
+    // WinUsbPortalIo::WriteInterrupt has its own write lock, and the commands go over the control
+    // pipe, so these two don't need io_mutex_ (nor wait for each other).
+    ok = winusb_->WriteInterrupt(packet.data(), kAudioPacketSize);
+  } else {
+    const auto start = std::chrono::steady_clock::now();
+    auto write = [this](const uint8_t* data, size_t size) {
+      if (audio_device_ != nullptr) return hid_write(audio_device_, data, size);  // own handle: no io_mutex_
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      return hid_write(device_, data, size);
+    };
+    const bool split = audio_hid_split_.load();
+    int first = -1;
+    int second = 0;
+    if (split) {
+      // Two reports of 32 bytes (16 samples each), each with report ID 0 in front.
+      constexpr size_t kHalf = kAudioPacketSize / 2;
+      uint8_t half[1 + kHalf];
+      half[0] = 0;
+      std::memcpy(half + 1, packet.data(), kHalf);
+      first = write(half, sizeof(half));
+      std::memcpy(half + 1, packet.data() + kHalf, kHalf);
+      second = first >= 0 ? write(half, sizeof(half)) : -1;
+      ok = first >= 0 && second >= 0;
+    } else {
+      uint8_t out[1 + kAudioPacketSize];
+      out[0] = 0;  // report ID
+      std::memcpy(out + 1, packet.data(), kAudioPacketSize);
+      first = write(out, sizeof(out));
+      ok = first >= 0;
+      if (HidSpeakerWriteTookHalf(first)) {
+        // The driver sent only the first half (audio.h): the second half goes out as its own report, and every
+        // packet from now on as two, as portal_speaker_hid_split does (it no longer needs to be set by hand).
+        audio_hid_split_.store(true);
+        constexpr size_t kHalf = kAudioPacketSize / 2;
+        uint8_t half[1 + kHalf];
+        half[0] = 0;
+        std::memcpy(half + 1, packet.data() + kHalf, kHalf);
+        second = write(half, sizeof(half));
+        ok = second >= 0;
+        REXLOG_INFO("Portal (usb): the portal took {} of {} bytes of a speaker packet; each packet goes out as two "
+                    "{}-byte reports from now on", first, sizeof(out), sizeof(half));
+      }
+    }
+    // What the HID driver took of the first packet: hid_write returns the bytes written, so a 65-byte write
+    // that comes back as 33 means the driver sent only the first half (Core of Light #153/#154).
+    if (!audio_first_write_logged_) {
+      audio_first_write_logged_ = true;
+      if (split) {
+        REXLOG_INFO("Portal (usb): first speaker packet on HID as two 33-byte reports: {} and {} bytes taken", first,
+                    second);
+      } else {
+        REXLOG_INFO("Portal (usb): first speaker packet on HID: {} of {} bytes taken", first, 1 + kAudioPacketSize);
+      }
+    }
+    // How long the writes take, once per run in the log (Core of Light #102: on the Windows HID driver a
+    // write waits for the portal to take the packet).
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (audio_writes_timed_ < kAudioWritesTimed) {
+      audio_write_ms_sum_ += ms;
+      audio_write_ms_max_ = std::max(audio_write_ms_max_, ms);
+      if (++audio_writes_timed_ == kAudioWritesTimed) {
+        REXLOG_INFO("Portal (usb): speaker writes took {:.1f} ms on average, {:.1f} ms at most ({} writes, {})",
+                    audio_write_ms_sum_ / kAudioWritesTimed, audio_write_ms_max_, kAudioWritesTimed,
+                    audio_device_ != nullptr ? "own handle" : "shared handle");
+      }
+    }
+  }
+  if (speaker_health_.Note(ok)) {
+    REXLOG_WARN("Portal: the portal's speaker took no sound ({} writes in a row failed); the sound goes to the PC's "
+                "speakers now", SpeakerWriteHealth::kGiveUpAfter);
+  } else if (!ok) {
+    if (winusb_) {
+      // Why, on WinUSB (Core of Light #153: every packet failed there and the log didn't say how).
+      REXLOG_WARN("Portal: speaker audio write failed (WinUSB error {}{})", winusb_->last_write_error(),
+                  winusb_->last_write_timed_out() ? ", the portal didn't take it within 500 ms" : "");
+    } else {
+      REXLOG_WARN("Portal: speaker audio write failed");
+    }
+  }
+}
+
+#if defined(_WIN32) && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+namespace {
+
+// Sleeps until `when` to within about half a millisecond: a 4 ms packet clock can't use
+// sleep_until, whose wake-ups are only as fine as Windows' 15.6 ms timer unless something raised it.
+void SleepUntilPrecise(std::chrono::steady_clock::time_point when) {
+  const auto now = std::chrono::steady_clock::now();
+  if (when <= now) return;
+#ifdef _WIN32
+  static thread_local HANDLE timer = CreateWaitableTimerExW(
+      nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  if (timer) {
+    LARGE_INTEGER due;
+    // Negative: relative, in 100 ns units.
+    due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(when - now).count() / 100;
+    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+      WaitForSingleObject(timer, INFINITE);
+      return;
+    }
+  }
+#endif
+  std::this_thread::sleep_until(when);
+}
+
+}  // namespace
+
+// PopWait also returns nullopt on a timeout, so the loop only ends once the destructor sets
+// audio_stopping_. With pacing (SetAudioPacing), a sound starts once `lead` packets are queued (or
+// 30 ms passed), those go out at once to fill the portal's buffer, then one packet each 4 ms; a gap
+// in the game's stream longer than the lead restarts the clock (Core of Light #67: a HID Traptanium
+// portal that stutters; the game's own stream is real time, 7.5 ms frames up to ~12 ms apart).
+// The queue drops its oldest packets when the portal takes them slower than the game sends (a full 256 ms): the
+// start of a sound is lost and its end heard. Said in the log, at most every 5 s (Core of Light #153: on the HID
+// driver each trap's first line, which plays while the trap is still being read, was heard only at its end).
+// now_or_never: a sound ended, the thread sits idle or stops: what wasn't said yet is said regardless of the 5 s
+// (else a sound's last drops would wait for the next sound, or never come).
+void UsbPortal::NoteDroppedAudio(bool now_or_never) {
+  const size_t dropped = audio_queue_.Dropped();
+  if (dropped == audio_dropped_logged_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!now_or_never && now < audio_drop_log_next_) return;
+  REXLOG_WARN("Portal: {} speaker packets ({} ms of sound) dropped, the portal took them slower than they came ({} "
+              "in all, {})", dropped - audio_dropped_logged_,
+              (dropped - audio_dropped_logged_) * 1000 * kAudioSamplesPerPacket / kAudioSampleRate, dropped,
+              winusb_ ? "WinUSB" : (audio_device_ != nullptr ? "HID, own handle" : "HID, shared handle"));
+  audio_dropped_logged_ = dropped;
+  audio_drop_log_next_ = now + std::chrono::seconds(5);
+}
+
 void UsbPortal::AudioWriterLoop() {
+  OpenAudioHandle();
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kPacketTime = std::chrono::microseconds(1000000 * kAudioSamplesPerPacket / kAudioSampleRate);
+  bool playing = false;
+  Clock::time_point next{};
   for (;;) {
-    auto packet = audio_queue_.PopWait(std::chrono::milliseconds(500));
-    if (!packet) {
-      if (audio_stopping_.load()) return;
+    const int lead = audio_pacing_lead_.load();
+    if (lead > 0 && !playing) {
+      // Wait for the sound's first packets to collect.
+      auto first = audio_queue_.PopWait(std::chrono::milliseconds(500));
+      if (!first) {
+        NoteDroppedAudio(true);
+        if (audio_stopping_.load()) return;
+        continue;
+      }
+      const auto collect_until = Clock::now() + std::chrono::milliseconds(30);
+      while (audio_queue_.Size() + 1 < size_t(lead) && Clock::now() < collect_until &&
+             !audio_stopping_.load()) {
+        SleepUntilPrecise(Clock::now() + std::chrono::milliseconds(2));
+      }
+      WriteAudioPacket(*first);
+      for (int i = 1; i < lead; ++i) {
+        auto more = audio_queue_.PopWait(std::chrono::milliseconds(0));
+        if (!more) break;
+        WriteAudioPacket(*more);
+      }
+      playing = true;
+      next = Clock::now() + kPacketTime;
       continue;
     }
-    std::lock_guard<std::mutex> lock(io_mutex_);
-    uint8_t out[1 + kAudioPacketSize];
-    out[0] = 0;  // report ID
-    std::memcpy(out + 1, packet->data(), kAudioPacketSize);
-    const bool ok = winusb_ ? winusb_->WriteInterrupt(packet->data(), kAudioPacketSize)
-                            : hid_write(device_, out, sizeof(out)) >= 0;
-    if (!ok) REXLOG_WARN("Portal: speaker audio write failed");
+    // Without pacing every packet goes as soon as it is there; with it, the next one waits for its
+    // turn, and a sound that ends (nothing for longer than the lead) starts over with a new lead.
+    const auto wait = lead > 0 ? std::chrono::milliseconds(4 * lead + 8) : std::chrono::milliseconds(500);
+    auto packet = audio_queue_.PopWait(wait);
+    if (!packet) {
+      NoteDroppedAudio(true);  // a sound ended (or the thread stops): what it lost
+      if (audio_stopping_.load()) return;
+      playing = false;
+      continue;
+    }
+    if (lead > 0) {
+      const auto now = Clock::now();
+      if (now > next + kPacketTime * lead) {
+        next = now;  // fell behind (a long gap): the portal's buffer is empty anyway
+      }
+      SleepUntilPrecise(next);
+      next += kPacketTime;
+    }
+    WriteAudioPacket(*packet);
+    NoteDroppedAudio();
   }
 }
 

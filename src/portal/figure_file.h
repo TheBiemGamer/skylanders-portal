@@ -21,12 +21,20 @@ std::optional<FigureData> LoadFigureFile(const std::filesystem::path& path);
 // (for example the parent directory does not exist); the temporary file is cleaned up either way.
 bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data);
 
+// Whether a file's name makes it a figure file, any case: ".dump" (ours), ".sky" (RPCS3's, Dolphin's
+// and Cemu's virtual figures, the same 1 KB of toy data; Core of Light #88), ".bin" (a raw NFC
+// dump) or ".dmp" (dump tools' other name for the raw 1 KB; Core of Light Discussions #79). Core of
+// Light counts the same files through this function. The size is checked where the file is read
+// (LoadFigureFile): a .dmp of any other size (a crash dump) is no figure.
+bool IsFigureFileName(const std::filesystem::path& path);
+
 // Backups of figure files, so a bad write or a mistake doesn't cost a figure's progress (level,
 // gold, upgrades live in the file). The folder of `file`'s backups: Backups\Figures next to the
 // figures folder in use (`figures_dir`; normally the data folder's Figures, a test's own copy in a
-// scripted run), followed by the file's path under it without ".dump" (Giants\Tree Rex), or
-// Backups\Figures\Other\<name> for a file elsewhere. Outside the figures folder on purpose: the
-// portal menu reads every figure-sized file under it.
+// scripted run), followed by the file's path under it without ".dump" (Giants\Tree Rex), another
+// kind with its extension in brackets (Giants\Tree Rex (sky)), so "Tree Rex.dump" and "Tree Rex.sky"
+// side by side keep their own backups; or Backups\Figures\Other\<name> for a file elsewhere. Outside
+// the figures folder on purpose: the portal menu reads every figure-sized file under it.
 inline constexpr int kFigureBackups = 10;
 std::filesystem::path FigureBackupDir(const std::filesystem::path& file, const std::filesystem::path& figures_dir);
 // Copies `file` as it is now into `backup_dir` as <name> (default: the local date and time,
@@ -50,13 +58,9 @@ bool RestoreFigureBackup(const std::filesystem::path& backup, const std::filesys
 uint16_t ReadFigureId(const FigureData& data);
 uint16_t ReadFigureVariant(const FigureData& data);
 
-// True when block 0's CRC (little-endian uint16 at 0x1E, over bytes 0x00-0x1D) matches. Every real
-// figure has it; a mismatch means the header was read wrong, and the file would not load.
-bool HasValidHeaderCrc(const FigureData& data);
-
 // Builds a blank, valid figure for `id`/`variant`: correct manufacturer bytes, id, variant, CRC,
-// and Mifare sector-trailer access bits. The 4-byte serial is normally random; the explicit-serial
-// overload exists so callers (tests) can get a deterministic result.
+// and Mifare sector-trailer access bits (see docs/architecture.md, "Figures"). The 4-byte serial is normally
+// random; the explicit-serial overload exists so callers (tests) can get a deterministic result.
 FigureData CreateBlankFigure(uint16_t id, uint16_t variant);
 FigureData CreateBlankFigure(uint16_t id, uint16_t variant, std::array<uint8_t, 4> serial);
 

@@ -1,6 +1,7 @@
 #include "portal/software/software_portal.h"
 
 #include <algorithm>
+#include <system_error>
 #include <initializer_list>
 
 namespace skylanders::portal {
@@ -9,8 +10,6 @@ namespace {
 
 // A new figure shows as "added" for this many status reports before it settles to "ready".
 constexpr int kAddedReports = 8;
-// A held read (PlaceArrivingFigure) is refused after this: the real figure stopped arriving.
-constexpr auto kHeldReadTimeout = std::chrono::seconds(2);
 
 Report MakeReport(std::initializer_list<uint8_t> bytes) {
   Report r{};
@@ -35,11 +34,10 @@ void SoftwarePortal::Write(const Report& in) {
     std::lock_guard<std::mutex> lock(mu_);
     switch (in[0]) {
       case 'R':  // ready
-        replies_.push_back(MakeReport({0x52, 0x02, 0x1B}));
+        replies_.push_back({MakeReport({0x52, 0x02, 0x1B})});
         break;
       case 'A': {  // activate (argument != 0) or deactivate (argument == 0)
         const bool activate = in[1] != 0;
-        for (Slot& s : slots_) FinishSwapLocked(s);  // nothing to announce a swap against
         if (activate && !active_) {
           // Figures are announced when the portal goes from inactive to active. The game repeats
           // 'A 01' about every 10 seconds while it is already active; announcing again then made
@@ -51,39 +49,43 @@ void SoftwarePortal::Write(const Report& in) {
             }
           }
         } else if (!activate) {
-          for (Slot& s : slots_) s.state = SlotState::kEmpty;  // figures stay; just not reported
+          for (Slot& s : slots_) {
+            if (s.swap_pending) ApplySwapLocked(s);  // nobody watches: the swap happens at once
+            s.state = SlotState::kEmpty;  // figures stay; just not reported
+          }
         }
         active_ = activate;
-        replies_.push_back(MakeReport({0x41, in[1], 0xFF, 0x77}));
+        replies_.push_back({MakeReport({0x41, in[1], 0xFF, 0x77})});
         break;
       }
       case 'M': {  // audio firmware version: says whether the portal has a speaker
         PortalAudioSink* sink = audio_sink_.load();
-        replies_.push_back(sink ? MakeReport({0x4D, in[1], kAudioCapableVersion[0],
-                                              kAudioCapableVersion[1]})
-                                : MakeReport({0x4D, in[1], 0x00, 0x19}));
+        replies_.push_back({sink ? MakeReport({0x4D, in[1], kAudioCapableVersion[0],
+                                               kAudioCapableVersion[1]})
+                                 : MakeReport({0x4D, in[1], 0x00, 0x19})});
         break;
       }
       case 'J':  // Trap Team portal sync: acknowledged with a bare 4A report
-        replies_.push_back(MakeReport({0x4A}));
+        replies_.push_back({MakeReport({0x4A})});
         break;
       case 'Q': {  // read one block of a figure
         const uint8_t slot = in[1] & 0x0F;
         const uint8_t block = in[2];
         Report out = MakeReport({0x51, slot, block});
         const Slot& s = slots_[slot];
-        if (s.present && !s.pending && block < kBlockCount && block >= s.ready_blocks) {
-          held_ = HeldRead{slot, block, std::chrono::steady_clock::now()};  // answered by Read
-          break;
-        }
-        if (s.present && !s.pending && block < kBlockCount) {
+        if (s.present && block < kBlockCount) {
+          if (s.loading && !s.known.test(block)) {
+            // Not read from the real toy yet: the reply waits for it (FillBlock).
+            replies_.push_back({out, slot, block, std::chrono::steady_clock::now()});
+            break;
+          }
           out[1] |= 0x10;
           std::copy_n(s.data.begin() + block * kBlockSize, kBlockSize, out.begin() + 3);
           if (research_log_) {
             research_log_("read", slot, block, &s.data[block * kBlockSize], kBlockSize);
           }
         }
-        replies_.push_back(out);
+        replies_.push_back({out});
         break;
       }
       case 'W': {  // write one block of a figure
@@ -91,16 +93,22 @@ void SoftwarePortal::Write(const Report& in) {
         const uint8_t block = in[2];
         Report out = MakeReport({0x57, slot, block});
         Slot& s = slots_[slot];
-        // Mid-swap the write was meant for the figure that is leaving: refuse it.
-        if (s.present && !s.pending && block < s.ready_blocks) {
+        if (s.present && block < kBlockCount) {
           out[1] |= 0x10;
           std::copy_n(in.begin() + 3, kBlockSize, s.data.begin() + block * kBlockSize);
           if (research_log_) {
             research_log_("write", slot, block, &s.data[block * kBlockSize], kBlockSize);
           }
-          written = WriteEvent{static_cast<int>(slot), s.data, s.source};
+          if (s.loading) {
+            // The game's own version of the block: the toy's, still to come, doesn't replace it.
+            s.known.set(block);
+            AnswerWaitsLocked(slot, block);
+          }
+          // A loading copy's writes aren't saved: its file gets the whole copy (FinishLoading).
+          written = WriteEvent{static_cast<int>(slot), s.data,
+                               s.loading ? std::optional<std::filesystem::path>{} : s.source};
         }
-        replies_.push_back(out);
+        replies_.push_back({out});
         break;
       }
       default:
@@ -117,30 +125,41 @@ void SoftwarePortal::Write(const Report& in) {
 
 Report SoftwarePortal::Read() {
   std::lock_guard<std::mutex> lock(mu_);
-  if (held_) {
-    const Slot& s = slots_[held_->slot];
-    const bool there = s.present && !s.pending;
-    if (there && held_->block >= s.ready_blocks &&
-        std::chrono::steady_clock::now() - held_->since < kHeldReadTimeout) {
-      return Report{};  // still reading: nothing to say, no status either
-    }
-    Report out = MakeReport({0x51, static_cast<uint8_t>(held_->slot), static_cast<uint8_t>(held_->block)});
-    if (there && held_->block < s.ready_blocks) {
-      out[1] |= 0x10;
-      std::copy_n(s.data.begin() + held_->block * kBlockSize, kBlockSize, out.begin() + 3);
-      if (research_log_) {
-        research_log_("read", held_->slot, held_->block, &s.data[held_->block * kBlockSize], kBlockSize);
-      }
-    }
-    held_.reset();
-    return out;
-  }
   if (!replies_.empty()) {
-    Report r = replies_.front();
+    Reply& front = replies_.front();
+    if (front.wait_slot >= 0) {
+      // Busy reading, as a real portal is: nothing to give yet (an empty report).
+      if (std::chrono::steady_clock::now() - front.since < kReadHoldLimit) return Report{};
+      // The block didn't come in time: a read that failed, which the game asks again.
+      front.wait_slot = -1;
+    }
+    const Report r = front.report;
     replies_.pop_front();
     return r;
   }
   return StatusReportLocked();
+}
+
+void SoftwarePortal::AnswerWaitsLocked(int slot, int block) {
+  const Slot& s = slots_[slot];
+  for (Reply& r : replies_) {
+    if (r.wait_slot != slot || (block >= 0 && r.wait_block != block)) continue;
+    if (s.present && (!s.loading || s.known.test(size_t(r.wait_block)))) {
+      r.report[1] |= 0x10;
+      std::copy_n(s.data.begin() + size_t(r.wait_block) * kBlockSize, kBlockSize, r.report.begin() + 3);
+    }
+    r.wait_slot = -1;
+  }
+}
+
+void SoftwarePortal::EndLoadingLocked(int slot) {
+  Slot& s = slots_[slot];
+  if (!s.loading) return;
+  for (Reply& r : replies_) {
+    if (r.wait_slot == slot) r.wait_slot = -1;  // without the figure flag: no figure there
+  }
+  s.loading = false;
+  s.known.reset();
 }
 
 Report SoftwarePortal::StatusReportLocked() {
@@ -158,10 +177,8 @@ Report SoftwarePortal::StatusReportLocked() {
     if (s.state == SlotState::kAdded) {
       if (--s.reports_left <= 0) s.state = SlotState::kReady;
     } else if (s.state == SlotState::kRemoving) {
-      if (s.pending) {  // the game has seen the old figure leave; the new one arrives
-        FinishSwapLocked(s);
-        s.state = SlotState::kAdded;
-        s.reports_left = kAddedReports;
+      if (s.swap_pending) {
+        ApplySwapLocked(s);  // the old figure was reported as removing: now the new one
       } else {
         s.state = SlotState::kEmpty;
       }
@@ -170,54 +187,115 @@ Report SoftwarePortal::StatusReportLocked() {
   return r;
 }
 
+void SoftwarePortal::ApplySwapLocked(Slot& s) {
+  EndLoadingLocked(static_cast<int>(&s - slots_.data()));
+  s.swap_pending = false;
+  s.present = true;
+  s.data = s.next_data;
+  s.source = std::move(s.next_source);
+  s.next_data = FigureData{};
+  s.next_source.reset();
+  if (active_) {
+    s.state = SlotState::kAdded;
+    s.reports_left = kAddedReports;
+  } else {
+    s.state = SlotState::kEmpty;
+  }
+}
+
 namespace {
 
-bool SameFile(const std::filesystem::path& a, const std::filesystem::path& b) {
+// The same file under two spellings (relative and absolute, other case) counts as the same.
+bool SameFigureFile(const std::filesystem::path& a, const std::filesystem::path& b) {
+  if (a == b) return true;
   std::error_code ec;
   const bool same = std::filesystem::equivalent(a, b, ec);
-  return ec ? a == b : same;
+  return !ec && same;
 }
 
 }  // namespace
-
-int SoftwarePortal::SlotWithSourceLocked(const std::filesystem::path& file) const {
-  for (int i = 0; i < kMaxFigures; ++i) {
-    const Slot& s = slots_[i];
-    if (!s.present) continue;
-    const auto& source = s.pending ? s.pending->source : s.source;
-    if (source && SameFile(*source, file)) return i;
-  }
-  return -1;
-}
-
-int SoftwarePortal::SlotWithSource(const std::filesystem::path& file) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return SlotWithSourceLocked(file);
-}
-
-void SoftwarePortal::FinishSwapLocked(Slot& s) {
-  if (!s.pending) return;
-  s.data = s.pending->data;
-  s.source = std::move(s.pending->source);
-  s.pending.reset();
-}
 
 bool SoftwarePortal::PlaceFigure(int slot, const FigureData& data,
                                  std::optional<std::filesystem::path> source) {
   if (slot < 0 || slot >= kMaxFigures) return false;
   std::lock_guard<std::mutex> lock(mu_);
+  return PlaceLocked(slot, data, std::move(source));
+}
+
+bool SoftwarePortal::PlaceLoadingFigure(int slot, const FigureData& data,
+                                        const std::bitset<kBlockCount>& known,
+                                        std::optional<std::filesystem::path> source) {
+  if (slot < 0 || slot >= kMaxFigures) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  Slot& s = slots_[slot];
+  if (s.present || s.swap_pending || !PlaceLocked(slot, data, std::move(source))) return false;
+  s.loading = !known.all();
+  s.known = s.loading ? known : std::bitset<kBlockCount>{};
+  return true;
+}
+
+bool SoftwarePortal::FillBlock(int slot, int block, std::span<const uint8_t> bytes) {
+  if (slot < 0 || slot >= kMaxFigures || block < 0 || block >= int(kBlockCount) || bytes.size() < kBlockSize) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  Slot& s = slots_[slot];
+  if (!s.present || !s.loading || s.known.test(size_t(block))) return false;
+  std::copy_n(bytes.begin(), kBlockSize, s.data.begin() + size_t(block) * kBlockSize);
+  s.known.set(size_t(block));
+  AnswerWaitsLocked(slot, block);
+  return true;
+}
+
+std::optional<int> SoftwarePortal::WantedBlock(int slot) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const Reply& r : replies_) {
+    if (r.wait_slot == slot) return r.wait_block;
+  }
+  return std::nullopt;
+}
+
+bool SoftwarePortal::IsLoading(int slot) const {
+  if (slot < 0 || slot >= kMaxFigures) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  return slots_[slot].present && slots_[slot].loading;
+}
+
+bool SoftwarePortal::FinishLoading(int slot, const FigureData& saved) {
+  if (slot < 0 || slot >= kMaxFigures) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  Slot& s = slots_[slot];
+  if (!s.present || !s.loading || !s.known.all() || s.data != saved) return false;
+  s.loading = false;
+  s.known.reset();
+  return true;
+}
+
+bool SoftwarePortal::PlaceLocked(int slot, const FigureData& data, std::optional<std::filesystem::path> source) {
+  // One file, one slot: two slots on the same file save over each other, and one of them loses its
+  // progress (Core of Light #60, TheBiemGamer). The menus show such a figure as taken; this catches
+  // every other way in. The same slot again (a swap to the same file) is fine.
   if (source) {
-    const int holder = SlotWithSourceLocked(*source);
-    if (holder != -1 && holder != slot) return false;
+    for (int other = 0; other < kMaxFigures; ++other) {
+      const Slot& o = slots_[other];
+      if (other != slot && o.present && o.source && SameFigureFile(*o.source, *source)) return false;
+      if (other != slot && o.swap_pending && o.next_source && SameFigureFile(*o.next_source, *source)) return false;
+    }
   }
   Slot& s = slots_[slot];
+  // A swap while the game watches: writes it still sends for the old figure (right after a villain
+  // capture, say) would land in the new figure's file (Core of Light #60, TheBiemGamer). The old one
+  // is reported as removing for one status report first, its writes still going to its own file.
   if (active_ && s.present) {
-    // Swap: the game sees the old figure leave first (see the header).
-    s.pending = Slot::Pending{data, std::move(source)};
+    s.swap_pending = true;
+    s.next_data = data;
+    s.next_source = std::move(source);
     s.state = SlotState::kRemoving;
     return true;
   }
-  s.pending.reset();
+  EndLoadingLocked(slot);  // a loading copy replaced while the game isn't watching
+  s.swap_pending = false;
+  s.next_source.reset();
   s.present = true;
   s.data = data;
   s.source = std::move(source);
@@ -230,37 +308,18 @@ bool SoftwarePortal::PlaceFigure(int slot, const FigureData& data,
   return true;
 }
 
-bool SoftwarePortal::PlaceArrivingFigure(int slot, const FigureData& data, int ready_blocks,
-                                         std::optional<std::filesystem::path> source) {
-  if (slot < 0 || slot >= kMaxFigures || HasFigure(slot)) return false;
-  if (!PlaceFigure(slot, data, std::move(source))) return false;
-  std::lock_guard<std::mutex> lock(mu_);
-  slots_[slot].ready_blocks = std::clamp(ready_blocks, 0, static_cast<int>(kBlockCount));
-  return true;
-}
-
-bool SoftwarePortal::FillFigure(int slot, const FigureData& data, int ready_blocks) {
-  if (slot < 0 || slot >= kMaxFigures) return false;
-  std::lock_guard<std::mutex> lock(mu_);
-  Slot& s = slots_[slot];
-  if (!s.present) return false;
-  const int ready = std::clamp(ready_blocks, s.ready_blocks, static_cast<int>(kBlockCount));
-  std::copy(data.begin() + s.ready_blocks * kBlockSize, data.begin() + ready * kBlockSize,
-            s.data.begin() + s.ready_blocks * kBlockSize);
-  s.ready_blocks = ready;
-  return true;
-}
-
 bool SoftwarePortal::RemoveFigure(int slot) {
   if (slot < 0 || slot >= kMaxFigures) return false;
   std::lock_guard<std::mutex> lock(mu_);
   Slot& s = slots_[slot];
   if (!s.present) return false;
+  EndLoadingLocked(slot);
   s.present = false;
-  s.ready_blocks = kBlockCount;
   s.data = FigureData{};
   s.source.reset();
-  s.pending.reset();
+  s.swap_pending = false;
+  s.next_data = FigureData{};
+  s.next_source.reset();
   s.state = active_ ? SlotState::kRemoving : SlotState::kEmpty;
   return true;
 }

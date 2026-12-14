@@ -230,15 +230,23 @@ bool WinUsbPortalIo::WriteInterrupt(const uint8_t* data, size_t size) {
   overlapped.hEvent = event;
   ResetEvent(event);
   ULONG written = 0;
+  bool timed_out = false;
   BOOL ok = WinUsb_WritePipe(winusb, out_pipe_, const_cast<PUCHAR>(data), static_cast<ULONG>(size), nullptr,
                              &overlapped);
-  if (!ok && GetLastError() == ERROR_IO_PENDING) {
+  DWORD error = ok ? 0 : GetLastError();
+  if (!ok && error == ERROR_IO_PENDING) {
     if (WaitForSingleObject(event, kControlTimeoutMs) == WAIT_TIMEOUT) {
+      timed_out = true;
       WinUsb_AbortPipe(winusb, out_pipe_);
       WaitForSingleObject(event, kControlTimeoutMs);
     }
     ok = WinUsb_GetOverlappedResult(winusb, &overlapped, &written, FALSE);
+    error = ok ? 0 : GetLastError();
   }
+  // Why it failed, for the speaker's log line (Core of Light #153: a Traptanium portal on WinUSB took
+  // no sound packet at all, the log said only "write failed").
+  last_write_error_.store(error);
+  last_write_timed_out_.store(timed_out);
   return ok != FALSE;
 }
 

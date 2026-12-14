@@ -41,6 +41,10 @@ class WinUsbPortalIo {
   int Read(uint8_t* out, size_t size);
   // Speaker audio on the interrupt OUT pipe; false if there is none or it wasn't taken.
   bool WriteInterrupt(const uint8_t* data, size_t size);
+  // Why the last WriteInterrupt failed, for the log: the Windows error code (0 when it went out)
+  // and whether the portal didn't take it within kControlTimeoutMs.
+  unsigned long last_write_error() const { return last_write_error_.load(); }
+  bool last_write_timed_out() const { return last_write_timed_out_.load(); }
 
  private:
   void ReaderLoop();
@@ -55,6 +59,8 @@ class WinUsbPortalIo {
   std::thread reader_;
   std::atomic<bool> stopping_{false};
   std::atomic<bool> failed_{false};
+  std::atomic<unsigned long> last_write_error_{0};
+  std::atomic<bool> last_write_timed_out_{false};
   std::mutex answers_mutex_;
   std::deque<std::array<uint8_t, kReportSize>> answers_;
   std::mutex write_mutex_;  // one interrupt OUT write at a time (write_event_)

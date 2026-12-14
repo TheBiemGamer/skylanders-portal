@@ -36,9 +36,13 @@ std::optional<AudioPacket> AudioPacketQueue::PopWait(std::chrono::milliseconds t
   return p;
 }
 
-size_t AudioPacketQueue::Dropped() const {
+size_t AudioPacketQueue::Size() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return dropped_;
+  return packets_.size();
+}
+
+size_t AudioPacketQueue::Dropped() const {
+  return dropped_.load(std::memory_order_relaxed);
 }
 
 void AudioPacketQueue::Close() {

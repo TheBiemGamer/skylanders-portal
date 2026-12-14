@@ -23,15 +23,18 @@ struct FigureStats {
   uint32_t gold;
   std::string nickname;
   uint32_t play_seconds;
-  uint16_t upgrades;   // the raw upgrade bits (bit 0: a path is chosen, bit 1: the second path)
+  // The upgrade bits as the game puts them together (AbilityFlags): 0 a path is chosen, 1 the second
+  // path, 2-5 the basic upgrades, 6-8 the chosen path's, 9 the Soul Gem, 10 the Wow Pow (Sky-Chi on
+  // a Sensei), 11-13 the other path's.
+  uint16_t upgrades;
   uint16_t hat;        // the game's hat number (kTfbSpyroTag_Hat_*), 0 = none
   uint16_t hero_points;
   uint8_t platforms;   // bit 0 Wii, bit 1 Xbox 360, bit 2 PS3
   std::optional<FigureDate> last_played;
   // Imaginators: the battle class a creation crystal's Imaginator was made with, the game's own
   // number (0 Knight, 1 Swashbuckler, 2 Brawler, 3 Sentinel, 5 Quickshot, 6 Bowslinger,
-  // 7 Bazooker, 8 Sorcerer, 10 Smasher, 11 Ninja). Read for every figure with the second area
-  // pair; it means that only on a creation crystal.
+  // 7 Bazooker, 8 Sorcerer, 10 Smasher, 11 Ninja). Only on a crystal holding an Imaginator; none on a
+  // blank crystal or any other figure.
   std::optional<uint8_t> creation_class;
 };
 
@@ -65,7 +68,22 @@ inline constexpr uint16_t kMaxFigureGold = 65000;
 // Puts `gold` into each save area whose header checks out (ParseFigureStats' rule) and fixes that
 // header's CRC, so whichever copy the game takes holds it. Only the header block changes: the
 // area's other checksums cover the blocks after it. Returns false, `data` unchanged, when no area
-// checks out (a figure never played has no gold to set yet).
+// checks out (a figure never played has no gold to set yet) or when the crypto provider fails; all
+// areas are encrypted before any is written, so a failure cannot leave a half-written figure.
 bool SetFigureGold(FigureData& data, uint16_t gold);
+
+// For a figure never played (both save areas still raw zeros, as a figure from the portal menu's
+// Create): writes the save area the games write at a figure's first save, holding `gold` and `xp`
+// (Spyro's Adventure's part, +0x00 u24, at most 33000; a chase figure's level 5, Core of Light #215)
+// and nothing else (no upgrades, hat or name), so SetFigureGold's job can be done for it too
+// (Core of Light #193: full gold skipped such figures, and a swap to one showed its 0 gold). As the
+// games do, the first save goes into the second area (blocks 0x24 on) with sequence 1, the first
+// stays empty; the three checksums as the games write them, checked against the owner's dumps
+// of Spyro's Adventure to SuperChargers (2026-12-04): +0x0E over the header block with 05 00 in
+// its place, +0x0C over data blocks 1-3, +0x0A over data blocks 4-6 and 0xE0 zero bytes (data
+// blocks: the sector trailers skipped). Not for traps, vehicles' or Imaginators' own figures
+// (other layouts or keys); the caller picks Skylanders of Spyro's Adventure to SuperChargers.
+// Returns false, `data` unchanged, when an area isn't blank or the crypto provider fails.
+bool CreateFigureSaveArea(FigureData& data, uint16_t gold, uint32_t xp = 0);
 
 }  // namespace skylanders::portal
