@@ -535,6 +535,20 @@ void BackUpBeforeFirstSave(const std::filesystem::path& file) {
   }
 }
 
+// Plays the software portal's speaker on the PC, or not, at portal_audio and portal_speaker_volume.
+// Called again when either changes, so both apply live.
+void ApplyPortalAudio(skylanders::portal::SoftwarePortal* software) {
+  if (!software) return;
+  skylanders::SdlPortalAudioSink* sink = nullptr;
+  if (REXCVAR_GET(portal_audio) != "off") {
+    // Opened at first use and kept for the whole process, like the portals themselves.
+    static std::unique_ptr<skylanders::SdlPortalAudioSink> opened = skylanders::SdlPortalAudioSink::Open();
+    sink = opened.get();
+  }
+  if (sink) sink->SetVolume(float(REXCVAR_GET(portal_speaker_volume)));
+  software->SetAudioSink(sink);
+}
+
 // Builds a ready-to-use SoftwarePortal, wired the same way regardless of whether this is the
 // startup portal or a live switch back into software mode from the settings (F4).
 skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
@@ -574,15 +588,7 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
     REXLOG_TRACE("Portal figure research: software slot {} block {} {} -> {}", slot, block, op,
                 skylanders::HexBytes(data, n));
   });
-  if (REXCVAR_GET(portal_audio) != "off") {
-    // Opened once and kept for the whole process, like the portals themselves.
-    static std::unique_ptr<skylanders::SdlPortalAudioSink> sink =
-        skylanders::SdlPortalAudioSink::Open();
-    if (sink) {
-      sink->SetVolume(float(REXCVAR_GET(portal_speaker_volume)));
-      software->SetAudioSink(sink.get());
-    }
-  }
+  ApplyPortalAudio(software);
   return software;
 }
 
@@ -713,6 +719,10 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
   // unregistered, matching this project's existing "portal lives for the whole process" pattern.
   rex::cvar::RegisterChangeCallback(
       "portal_mode", [](std::string_view, std::string_view new_value) { SwitchPortalMode(new_value); });
+  for (const char* name : {"portal_audio", "portal_speaker_volume"}) {
+    rex::cvar::RegisterChangeCallback(
+        name, [](std::string_view, std::string_view) { ApplyPortalAudio(g_software_portal.load()); });
+  }
 
   // Route the game's raw portal I/O here. Stays registered in every mode, including "none" (the
   // bridge then answers "device not connected"), so live portal_mode switches just work.
