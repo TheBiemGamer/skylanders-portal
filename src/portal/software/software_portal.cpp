@@ -335,6 +335,13 @@ bool SoftwarePortal::RemoveFigure(int slot) {
   return true;
 }
 
+void SoftwarePortal::SettleFigures() {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (Slot& s : slots_) {
+    if (s.present && s.state == SlotState::kAdded) s.state = SlotState::kReady;
+  }
+}
+
 bool SoftwarePortal::HasFigure(int slot) const {
   if (slot < 0 || slot >= kMaxFigures) return false;
   std::lock_guard<std::mutex> lock(mu_);

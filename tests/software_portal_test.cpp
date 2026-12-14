@@ -116,6 +116,17 @@ int main() {
     CHECK(slot_state(p.Read(), 0) == 1);
   }
 
+  // SettleFigures: a figure carried over from another portal shows as "ready" (1) at once.
+  {
+    SoftwarePortal p;
+    CHECK(p.PlaceFigure(0, pattern()));
+    p.Write(Cmd({'A', 0x01}));
+    p.Read();  // the 'A' reply
+    p.SettleFigures();
+    CHECK(slot_state(p.Read(), 0) == 1);
+    CHECK(slot_state(p.Read(), 1) == 0);
+  }
+
   // A figure placed after activation goes straight to "added". Other slots stay empty.
   {
     SoftwarePortal p;

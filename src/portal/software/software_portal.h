@@ -40,6 +40,9 @@ class SoftwarePortal : public PortalDevice {
                                                                                   // or `source` is in another slot
   bool RemoveFigure(int slot);  // false if out of range or empty; also forgets the source
   bool HasFigure(int slot) const;
+  // The figures placed so far are reported as present from now on, not as just added: for figures
+  // carried over from another portal that the game already has. Thread-safe.
+  void SettleFigures();
   std::optional<FigureData> Figure(int slot) const;
   std::optional<std::filesystem::path> Source(int slot) const;  // nullopt if empty, out of range, or no source
   // The slot whose figure was placed from `file` (the same file, however spelled), or -1.

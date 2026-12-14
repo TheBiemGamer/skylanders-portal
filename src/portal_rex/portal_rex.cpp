@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/kernel/xam/noncontroller.h>
@@ -228,7 +229,9 @@ void ApplyAnnounceStep(skylanders::portal::Report& report, AnnouncePhase& phase,
 // side of a live switch -- SoftwarePortal doesn't need hot-plug recovery, just the announce.
 class TransitioningPortal final : public skylanders::portal::PortalDevice {
  public:
-  explicit TransitioningPortal(skylanders::portal::PortalDevice* real) : real_(real) {}
+  // `announce` false: the portal holds the figures the game already has, so nothing is announced.
+  TransitioningPortal(skylanders::portal::PortalDevice* real, bool announce)
+      : real_(real), phase_(announce ? AnnouncePhase::kForceEmpty : AnnouncePhase::kDone) {}
 
   void Write(const skylanders::portal::Report& report) override { real_->Write(report); }
   void WriteAudio(std::span<const int16_t> pcm) override { real_->WriteAudio(pcm); }
@@ -241,7 +244,7 @@ class TransitioningPortal final : public skylanders::portal::PortalDevice {
 
  private:
   skylanders::portal::PortalDevice* real_;
-  AnnouncePhase phase_ = AnnouncePhase::kForceEmpty;
+  AnnouncePhase phase_;
   int added_reports_ = 0;
 };
 
@@ -409,8 +412,8 @@ std::function<void(int)> g_arrived_handler;  // guarded by g_arrived_mutex
 class HybridPortal final : public skylanders::portal::PortalDevice {
  public:
   HybridPortal(skylanders::portal::SoftwarePortal* software,
-               skylanders::portal::RealPortalBridge* bridge)
-      : software_(software), bridge_(bridge) {}
+               skylanders::portal::RealPortalBridge* bridge, bool announce)
+      : software_(software), bridge_(bridge), phase_(announce ? AnnouncePhase::kForceEmpty : AnnouncePhase::kDone) {}
 
   void Write(const skylanders::portal::Report& report) override {
     software_->Write(report);
@@ -426,7 +429,7 @@ class HybridPortal final : public skylanders::portal::PortalDevice {
  private:
   skylanders::portal::SoftwarePortal* software_;
   skylanders::portal::RealPortalBridge* bridge_;
-  AnnouncePhase phase_ = AnnouncePhase::kForceEmpty;
+  AnnouncePhase phase_;
   int added_reports_ = 0;
 };
 
@@ -624,6 +627,23 @@ void SwitchPortalMode(std::string_view mode_text) {
                 mode_text);
     return;
   }
+  // The menu's figures stay on the portal when the new mode has a virtual side too. Copies of real
+  // figures and copies still loading stay behind: the new bridge, if any, copies them again.
+  struct Carried {
+    int slot;
+    skylanders::portal::FigureData data;
+    std::optional<std::filesystem::path> source;
+  };
+  std::vector<Carried> carried;
+  skylanders::portal::SoftwarePortal* old_software = g_software_portal.load();
+  if (old_software && (*mode == skylanders::portal::PortalMode::kSoftware ||
+                       *mode == skylanders::portal::PortalMode::kHybrid)) {
+    skylanders::portal::RealPortalBridge* old_bridge = g_bridge.load();
+    for (int slot = 0; slot < skylanders::portal::kMaxFigures; ++slot) {
+      if (old_software->IsLoading(slot) || (old_bridge && old_bridge->IsCopySlot(slot))) continue;
+      if (auto data = old_software->Figure(slot)) carried.push_back({slot, *data, old_software->Source(slot)});
+    }
+  }
   // Whatever comes next, a running bridge stops (its thread sees the new generation).
   g_bridge_generation.fetch_add(1);
   g_bridge.store(nullptr);
@@ -652,7 +672,11 @@ void SwitchPortalMode(std::string_view mode_text) {
   }
 
   skylanders::portal::SoftwarePortal* software = SetUpSoftwarePortal();
+  for (const Carried& c : carried) software->PlaceFigure(c.slot, c.data, c.source);
   ReplayGameSetup(software);  // before anything can see it
+  software->SettleFigures();
+  const bool announce = carried.empty();
+  if (!announce) REXLOG_INFO("Portal: {} figure(s) stay on the portal", carried.size());
   g_usb_portal.store(nullptr);
   g_software_portal.store(software);
   if (*mode == skylanders::portal::PortalMode::kHybrid) {
@@ -674,12 +698,12 @@ void SwitchPortalMode(std::string_view mode_text) {
     };
     auto* bridge = new skylanders::portal::RealPortalBridge(software, std::move(options));
     g_bridge.store(bridge);
-    g_portal.store(new HybridPortal(software, bridge));  // never freed, see this function's comment
+    g_portal.store(new HybridPortal(software, bridge, announce));  // never freed, see this function's comment
     std::thread(BridgeThread, bridge, g_bridge_generation.load()).detach();
     REXLOG_INFO("Portal: hybrid (portal menu and real portal)");
     return;
   }
-  g_portal.store(new TransitioningPortal(software));  // never freed, see this function's comment
+  g_portal.store(new TransitioningPortal(software, announce));  // never freed, see this function's comment
   REXLOG_INFO("Portal: software");
 }
 
@@ -698,8 +722,8 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
   SwitchPortalMode(REXCVAR_GET(portal_mode));
 
   // The startup-only --portal_figure/--portal_test_figure flags only make sense once, for the
-  // portal this process actually boots into -- a later live switch back to software mode starts
-  // empty, same as if you'd launched straight into it.
+  // portal this process actually boots into; a later live switch carries the figures already on the
+  // portal over instead.
   if (portal::SoftwarePortal* software = g_software_portal.load()) {
     const std::string figure_path = REXCVAR_GET(portal_figure);
     if (!figure_path.empty()) {
